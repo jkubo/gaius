@@ -1,34 +1,30 @@
 # Contributing
 
-How to set up a dev environment, run the tests, and get a change merged. gaius
-is a small, dependency-light Python codebase: the core needs only `pyyaml`,
-most logic lives in `gaius/_core.py` and the split modules under `gaius/`, and
-the test suite runs in about two seconds — there is no excuse for skipping it.
+The core uses Python and PyYAML. The test suite also exercises the CLI,
+MCP tools, SQLite databases and subprocess hooks. Use synthetic session
+fixtures and a disposable home for any manual import or hook tests.
 
 ## Dev setup
 
-Requires Python >= 3.11 and [uv](https://docs.astral.sh/uv/) (plain pip works
-too).
+Use Python 3.11 or later. From a clean checkout, install the development
+and MCP extras, plus the packages used by the integration tests.
 
 ```bash
 git clone https://github.com/jkubo/gaius
 cd gaius
-uv sync --extra dev     # core deps + pytest
-uv run pytest -q        # full suite, ~2s
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[dev,mcp]' numpy cryptography coverage
+python -m pytest -q
 ```
 
-Optional extras if your change touches them:
+For branch coverage, include the whole package and inspect the modules
+your change touches. Subprocesses require separate instrumentation.
+The optional semantic extra can download model weights.
 
 ```bash
-uv sync --extra dev --extra mcp        # MCP server
-uv sync --extra dev --extra semantic   # embedding-based inject scoring
-```
-
-pip equivalent:
-
-```bash
-pip install -e ".[dev]"
-pytest -q
+python -m coverage run --branch --source=gaius -m pytest -q
+python -m coverage report -m gaius/search.py gaius/rankd.py
 ```
 
 ## Making changes

@@ -21,6 +21,17 @@ DRIFT_PAT='over limit|over the [0-9]+KB|joined-line defect|approaching limit|run
 DRIFT_PAT="$DRIFT_PAT"'|INDEX drift|index line\(s\) >|pointer\(s\) do not resolve'
 DRIFT_PAT="$DRIFT_PAT"'|pointer\(s\) RESOLVE but the target|Recent State bullet\(s\) >'
 DRIFT_PAT="$DRIFT_PAT"'|cite the SAME event|ungated file\(s\) over the|summary queue:'
+# Gap-72 per-entry accretion. The idx_entries guard prints "N troubleshooting/INDEX.md
+# line(s) >NB", and the nearest existing fragment above is 'index line\(s\) >' — lowercase
+# 'index', so it never matched "INDEX.md line(s) >" and the banner went unseen: exactly the
+# silent-clean class this pattern exists to prevent. Key off the Gap id, which is stable.
+DRIFT_PAT="$DRIFT_PAT"'|Gap-72 per-entry accretion'
+# Gap 82 union-merge splices. One if/elif prints two banners (the scan's findings, and
+# "DID NOT RUN" when git is unavailable); both carry "(Gap 82:", so one fragment covers the
+# failed scan too, which would otherwise read as clean.
+DRIFT_PAT="$DRIFT_PAT"'|\(Gap 82:'
+# Gap 93 pinned-bullet removals: both banners (findings, DID NOT RUN) carry "(Gap 93:".
+DRIFT_PAT="$DRIFT_PAT"'|\(Gap 93:'
 if echo "$OUT" | grep -qE "$DRIFT_PAT"; then
   TS="$(date +%Y-%m-%d)"
   REP="$MEM/drafts/mnemos-drift-$TS.md"

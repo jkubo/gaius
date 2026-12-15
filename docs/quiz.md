@@ -35,13 +35,15 @@ Weighted draw, not calendar intervals (those remain a later config overlay):
 | 4 | mastered | 1 |
 | 5 | parked | 1 |
 
-A miss resets the box to 0. A first `y` (fact still true) writes
-`confidence_source='human'` and `review_state='confirmed'`. Repeats only move
-the box — they do **not** increment `confirmation_count`, so reciting a fact
-cannot inflate inject rank. `n` rejects (`outcome='rejected'`, drops from
-inject) and resets the box.
+A miss resets the box to 0. Each `y` records a human endorsement and updates
+`human_reviewed_at`. Previous sightings and the date of the last independent
+check stay unchanged. A repeated endorsement can renew freshness without
+increasing the session count. An `n` rejects the claim, excludes it from
+injection and resets the box.
 
-`fact_type='live'` rows are excluded: they expire faster than a useful interval.
+The quiz excludes `live` facts. Use the
+[review commands](review-lifecycle.md#stage-3-verdicts-on-pending-facts)
+after checking current state.
 
 ## Card decks
 

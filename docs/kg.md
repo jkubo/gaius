@@ -134,6 +134,24 @@ $ gaius kg index --rebuild      # wipe + full pass over all live facts
 Reports when a fact hit the 8-entity co-occurrence cap, so truncation is never
 silent.
 
+### llm-extract — opt-in LLM typed relations
+
+Regex extraction stays the default zero-cost path and still runs on every
+`upsert_fact`. `gaius kg llm-extract` is an **explicit, cost-capped** extra pass
+that asks an OpenAI-compatible endpoint (`vllm_endpoint` / `endpoint` in config,
+same urllib client as `gaius record`) for `(subject, predicate, object, confidence)`
+tuples constrained to entities already in the fact. Written triples are tagged
+`source=llm_extract` so they can be audited or rolled back without touching regex
+rows. Never wired into `kg_index_fact`.
+
+```bash
+gaius kg llm-extract --fact-id 42
+gaius kg llm-extract --batch 20 --min-confidence 0.6
+gaius kg llm-extract --fact-id 42 --dry-run
+```
+
+Malformed model output is logged and skipped — no crash, no corrupt triple.
+
 ### invalidate — end a triple without deleting it
 
 State changes are recorded, not erased. `invalidate` stamps `valid_to` on the active
@@ -158,6 +176,24 @@ $ gaius kg export-links [--root DIR] [--max-links N] [--min-shared N]
 
 Only curated-note directories receive footers; hub/index files are link targets
 only, and generated or oversized files are skipped.
+
+### export-graph — Obsidian notes from live entities/triples
+
+Writes one Markdown note per KG entity into a dedicated subdirectory (default
+`<memory_dir>/kg-graph/`, override with `--out DIR`) so the typed graph can
+coexist with `export-links` without colliding with hand-authored vault files.
+Each note has YAML frontmatter (`type`, `entity_id`) and a body listing every
+**live** triple (`valid_to IS NULL`) as a real Obsidian `[[wikilink]]` to the
+other entity, annotated with the predicate and `valid_from`. Superseded
+triples (Graphiti-style: `add_triple` stamps `valid_to` on the prior open
+`(subject, predicate)` row) are not rendered as edges.
+
+Does not modify `export-links` or existing memory files.
+
+```bash
+$ gaius kg export-graph --out DIR
+$ gaius kg export-graph              # writes <memory_dir>/kg-graph/
+```
 
 ## Relationship to facts
 

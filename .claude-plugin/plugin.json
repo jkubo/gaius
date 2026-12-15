@@ -1,7 +1,7 @@
 {
   "name": "gaius",
-  "description": "Self-hosted memory for AI coding agents. Extracts facts from your past Claude Code / Gemini CLI / Codex sessions, ranks them, and injects only the relevant ones into new sessions. Hybrid BM25 + vector search over a local SQLite corpus, MCP tools for mid-session recall, fully offline.",
-  "version": "0.2.0",
+  "description": "Search past coding sessions in local SQLite, inspect evidence and deliver optional context to Claude Code. Includes MCP tools, startup hooks and opt-in per-prompt retrieval.",
+  "version": "0.3.0",
   "author": {
     "name": "Jay Kubo",
     "url": "https://github.com/jkubo"

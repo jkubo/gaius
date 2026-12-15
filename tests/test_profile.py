@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from gaius import profile as p
 from gaius import telemetry as t
 
@@ -150,6 +152,12 @@ def test_walk_stops_at_home_not_root(tmp_path):
 
 
 def test_walk_outside_home_does_not_climb_to_root(tmp_path):
+    """Outside $HOME with no git root above it, the walk stops at cwd. If any
+    directory above tmp_path is a git work tree (a stray /tmp/.git, a --basetemp
+    inside a checkout), _walk_stop correctly stops at that root instead and this
+    scenario cannot be built; the git-root case is pinned by the test below."""
+    if any((d / ".git").exists() for d in tmp_path.parents):
+        pytest.skip("tmp_path is inside a git work tree; the walk stops at its root by design")
     home = _home(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -159,6 +167,23 @@ def test_walk_outside_home_does_not_climb_to_root(tmp_path):
     texts = {f.read_text() for f in files if f.exists()}
     assert "proj\n" in texts
     assert "parent-of-outside\n" not in texts
+
+
+def test_walk_outside_home_stops_at_git_root(tmp_path):
+    """Outside $HOME inside a git work tree, the walk reaches the repo root and
+    no further, whatever sits above tmp_path."""
+    home = _home(tmp_path)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    cwd = repo / "sub"
+    cwd.mkdir()
+    _write(cwd / "CLAUDE.md", "sub\n")
+    _write(repo / "CLAUDE.md", "repo-root\n")
+    _write(tmp_path / "CLAUDE.md", "above-repo\n")
+    files = p.collect_instruction_files(cwd, home=home)
+    texts = {f.read_text() for f in files if f.exists()}
+    assert {"sub\n", "repo-root\n"} <= texts
+    assert "above-repo\n" not in texts
 
 
 def test_model_and_sampling_change_hash(tmp_path):

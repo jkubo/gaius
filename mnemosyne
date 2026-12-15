@@ -18,6 +18,8 @@ Commands:
                    budget, points at the heaviest lines to compress.
                    Surfaces the retire→review SUMMARY queue depth (Gap-63) as an
                    advisory banner — report, do not rank, never a drain target.
+                   Lints troubleshooting/INDEX.md per-entry size (Gap-72) as an
+                   advisory banner — p90-derived, never RED, never porcelain.
                    --porcelain  Machine contract (Gap-65): stdout is zero or more
                    `RED<TAB><relpath><TAB><reason>` lines and NOTHING else — no ANSI,
                    no table. Exit 0 = clean, 1 = blocking finding(s), 2 = internal
@@ -29,9 +31,12 @@ Commands:
 """
 
 import argparse
+import difflib
+import functools
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -63,6 +68,7 @@ THRESHOLDS = {
     "domain":     (150, 200),   # applies to all domain/*.md
     "skills":     (300, 500),   # skills/*.md — longer than domain (no gotchas), shorter than other
     "other":      (400, 600),   # host-layer topic files (narrative/deep-ref, OK to be long)
+    "include":    (400, 600),   # team-*.md @-included from ~/.claude/CLAUDE.md — lines as "other", bytes below
 }
 
 # Byte thresholds — (warn, error) BYTES per file category, evaluated ALONGSIDE the
@@ -93,16 +99,22 @@ THRESHOLDS = {
 # DECAYING yields (−1,037 → −637 → −244 B) against a measured +464 B/day net drift, and
 # `recent-roll` is structurally inert here (0 evictions at 7d/4d/2d — the gate is non-veto,
 # not age). Compression was exhausted; the number was the thing that was wrong.
-#   ⚠️ What actually breaks at RED is NOT injection — nothing stops injecting MEMORY.md at
-#   any size. RED trips .git/hooks/pre-commit in BOTH the memory repo and agent-memory
-#   (grep RED → exit 1), freezing every commit including the nightly auto-commit. Weigh a
-#   future change against THAT consequence, not against a phantom injection cut-off.
+#   ⚠️ TWO things break at RED, on two load paths (re-measured 2026-09-02, mnemos gyre #3):
+#   (1) RED trips .git/hooks/pre-commit in BOTH the memory repo and agent-memory
+#   (grep RED → exit 1) for any commit that STAGES the file (staged-scoped since 08-13).
+#   (2) Claude Code's auto-memory loader TRUNCATES MEMORY.md at ~24.4 KB of CHARACTERS,
+#   tail-first, and stamps the session "Only part of it was loaded" — observed live at
+#   26,453 chars: the loaded copy ended at L111 and the three newest Recent State bullets
+#   never reached the session. `gaius inject` is a separate, uncapped reader. An earlier
+#   wording here called that cut-off a phantom; a 09-01 handoff promoted it to "folklore".
+#   Both were wrong — the ERR (24,576 B) sits just under the cut, so RED is a real signal.
 #     err  = 28KB — 1.4× the warn, ≈7k tokens. Ceiling on a 3-domain-file load (~84KB)
 #                   and on one-pass readability for the surgeon who has to split it.
 # Categories absent from this map are line-gated only (skills/other are narrative
 # deep-reference by design; MEMORY.md has its own dedicated byte block in cmd_health).
 BYTE_THRESHOLDS = {
     "domain":     (20 * 1024, 28 * 1024),
+    "include":    (20 * 1024, 24 * 1024),   # Gap 78 — the MEMORY.md pair; see INCLUDE_FILES
 }
 
 # MEMORY.md injection-budget pair. Recalibrated 2026-08-13 (16/20 → 20/24).
@@ -110,6 +122,20 @@ BYTE_THRESHOLDS = {
 # place is how #181 left the suite asserting the superseded pair.
 MEMORY_BYTE_WARN = 20 * 1024
 MEMORY_BYTE_ERR = 24 * 1024
+
+# ── Gap 78: the @-included root files ───────────────────────────────────────
+# `~/.claude/CLAUDE.md` @-includes these two by path; since 2026-09-15 the ~/.claude/
+# copies are symlinks INTO this repo (mnemos #279, J's call). They are injected into
+# EVERY session, whole, exactly like MEMORY.md — the one difference is the consequence
+# past the ceiling: MEMORY.md is TRUNCATED at ~24.4 KB, an @-include is not, so past
+# 24 KB nothing is cut and every session pays the full cost instead. Same budget tier,
+# so the same (20/24 KB) pair. Before this they were "other": line-gated 400/600 only,
+# and recent-state read GREEN at 21.3 KB in 64 lines (mnemos #280) — Gap 51's shape,
+# one level up. A name SET, not a glob: root *.md also holds gotchas.md (80 KB+ by
+# design, read on demand, never injected whole), which must stay byte-ungated.
+INCLUDE_FILES = {"team-recent-state.md", "team-standing-gates.md", "team-app-gates.md",
+                 "team-feedback-rules.md"}
+RECENT_STATE_FILES = ("MEMORY.md", "team-recent-state.md")
 
 # ── Gap 58: the trees NOTHING gates ──────────────────────────────────────────
 # cmd_health _add()s exactly four sets: MEMORY.md/common.md, root *.md, domain/,
@@ -306,6 +332,296 @@ def scan_overview_header(memory_dir: Path, threshold: int = OVERVIEW_HEADER_WARN
     return []
 
 
+# ── Gap-72: troubleshooting/INDEX.md per-entry size (advisory) ───────────────
+# mnemosyne lints MEMORY.md gloss accretion (Gap-32, >600 B Recent-State / >350 B
+# Project-Files) and INDEX completeness (INDEX_TREES bijection) — but until #268
+# nothing measured a single INDEX *entry*. troubleshooting/INDEX.md is one-file-
+# per-line gloss; #266 wrote a 2,118 B entry that exceeded the previous max
+# (2,086) and was flagged by nothing. The 2,000-char runaway scanner never sees
+# this tree (scan_content_defects is fed MEMORY/common/root/domain/skills only).
+#
+# 🔴 A 600 B threshold would be WRONG here — that is MEMORY.md's always-loaded
+# bar. An INDEX is read on demand and legitimately denser.
+#
+# Measured 2026-08-27 (mnemos #268), list items excluding ## Entry points:
+#   troubleshooting n=164  p50=582  p90=1418  max=2138
+#   project         n=17   p50=804  p90=2456  max=5437  (APP vertical, 45 links)
+#   feedback        n=17   p50=440  p90=1428  max=3750  (HARD — General catalog)
+# project/ and feedback/ are EXCLUDED: their lines are hub/catalog rows — density
+# is the job of the Gap-32 split, not gloss accretion. A 1,400 B bar would flag
+# the APP vertical and HARD-General every run (alarm fatigue on the load-bearing
+# lines). Threshold = troubleshooting p90 rounded (~1,400 B), UTF-8 bytes.
+#
+# ADVISORY (YELLOW) by construction — an INDEX gloss is hand-written and
+# self-clears, so blocking it would wedge the nightly (same reasoning as Gap 64).
+INDEX_ENTRY_WARN = 1400
+INDEX_ENTRY_TREE = ("troubleshooting", "INDEX.md")
+
+
+def scan_index_entry_sizes(memory_dir: Path, threshold: int = INDEX_ENTRY_WARN):
+    """Gap 72: troubleshooting/INDEX.md list items over `threshold` UTF-8 bytes.
+
+    Returns [(lineno, nbytes, preview)] heaviest-first. Advisory only — never
+    blocks, never porcelain. Fails toward silence (a missing INDEX must not
+    blank the health run).
+    """
+    fat = []
+    try:
+        p = memory_dir.joinpath(*INDEX_ENTRY_TREE)
+        if not p.is_file():
+            return []
+        for i, raw in enumerate(p.open(), 1):
+            line = raw.rstrip("\n")
+            if not line.lstrip().startswith(("-", "*")):
+                continue
+            n = len(line.encode("utf-8", "replace"))
+            if n > threshold:
+                fat.append((i, n, line.lstrip()[:50]))
+    except Exception:
+        pass
+    fat.sort(key=lambda t: -t[1])
+    return fat
+
+
+# ── Gap 82: union-merge splice (Obsidian LiveSync "Concat both") ──────────────
+# 2026-09-22 the operator resolved a LiveSync conflict backlog with "Concat both". Read
+# from the installed plugin (0.25.79): that button stores `diff.map(e => e[1]).join("")`
+# over a CHARACTER-level `diff_main(left, right)`: every equal, deleted AND inserted
+# piece, in diff order. The result holds both generations interleaved mid-word
+# (`2026-089-241T…`, `CrashLoop bBackoOff`, `kuber0.netes.io/zon/site`), and blocks one side
+# deleted come back. 16 files sat spliced for a week, GREEN on every gate, because no gate
+# reads prose.
+#
+# Signature, per changed line: its closest HEAD line in the same diff hunk survives as an
+# EXACT subsequence (insert-only opcodes) and an insert is glued mid-word at EVERY
+# rotation-equivalent position. The slide is the load-bearing part: without it
+# `Logger` -> `Logger, Runner` can align as `Logg[er, Runn]er`, and a
+# `[[x]]` -> `[[specs/x]]` link rewrite as `[[s[pecs/s]ystem`.
+# `**Last updated**:` is skipped (a chain field, Gap 64 owns it); a pure-whitespace insert
+# is a word split, not a splice.
+# Measured 2026-09-29 (mnemos #291, /fable pass): recall on the 09-22 incident 7/16 files (nodes.md, the
+# APP auth posture, both storage.md, observability, tessera grant-mint, _index.md). ⛔ It
+# MISSES a fusion at a word END (`nodes=20` -> `nodes=2018`), one against a side that was
+# never committed, a split line, and a resurrected block; those need history, not this
+# scan (troubleshooting/livesync-concat-resolution-corrupts-the-vault.md). False
+# positives over 500 commits / 4,057 file-diffs: 2 lines (35 before the slide). A
+# file-diff here is one non-merge commit x one changed *.md with both sides present.
+# Re-measured after SPLICE_WINDOW + the subsequence filter: identical 7/16 and the same
+# 2 lines, sweep 33 s -> 15 s, live scan 3.1 s -> 1.7 s on a 570-dirty-file tree.
+# ADVISORY (YELLOW) by construction, never porcelain: partial recall plus 2 known false
+# positives is a prompt to read, not a reason to block a commit; a scan that FAILED says so.
+SPLICE_MIN_LINE = 13           # shorter lines carry too little to align
+SPLICE_MAX_LINE = 20000        # SequenceMatcher is quadratic; a line this long is a chain
+# A splice keeps its source line's slot in the hunk, so a new line is compared only with
+# the old lines within this many positions of its counterpart. Without it a replace hunk
+# costs old x new ratio passes: 107 s for an 800-line re-bullet, and the post-edit hook
+# runs this scan on every tool call in the memory repo. Hunks of <= 8 old lines are
+# compared in full, exactly as before.
+SPLICE_WINDOW = 8
+_SPLICE_WORD = re.compile(r"[0-9A-Za-z]")
+_SPLICE_SKIP_PREFIX = ("**Last updated**:",)
+
+
+def _is_subsequence(old: str, new: str) -> bool:
+    """True if `old` survives in `new` with only insertions, in linear time.
+
+    A necessary condition for `_splice_mid_inserts` (insert-only opcodes imply it), so
+    filtering on it first changes no result and skips the quadratic passes for the lines
+    that have no candidate at all, which is nearly all of them.
+    """
+    it = iter(new)
+    return all(c in it for c in old)
+
+
+def _splice_mid_inserts(old: str, new: str):
+    """Mid-word inserts if `old` survives in `new` as an exact subsequence, else None."""
+    ops = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+    if any(t in ("delete", "replace") for t, *_ in ops):
+        return None
+
+    def glued(a: int, b: int) -> bool:
+        return (0 < a and b < len(new)
+                and bool(_SPLICE_WORD.match(new[a - 1])) and bool(_SPLICE_WORD.match(new[b])))
+
+    out = []
+    for t, _i1, _i2, j1, j2 in ops:
+        if t != "insert" or not _SPLICE_WORD.search(new[j1:j2]):
+            continue
+        a, b, boundary = j1, j2, False
+        while True:                              # slide left through equivalent positions
+            if not glued(a, b):
+                boundary = True
+                break
+            if new[a - 1] != new[b - 1]:
+                break
+            a, b = a - 1, b - 1
+        a, b = j1, j2
+        while not boundary:                      # slide right
+            if not glued(a, b):
+                boundary = True
+                break
+            if new[a] != new[b]:
+                break
+            a, b = a + 1, b + 1
+        if not boundary:
+            out.append(new[j1:j2])
+    return out or None
+
+
+def union_splice_lines(old_text: str, new_text: str):
+    """Lines of `new_text` that are a union-merge splice of a line of `old_text`.
+
+    Returns [(lineno, inserts, preview)]. Pure: no git, no filesystem.
+    """
+    a, b = old_text.splitlines(), new_text.splitlines()
+    hits = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag not in ("replace", "insert"):
+            continue
+        lo_all, hi_all = max(0, i1 - 1), i2 + 1   # the hunk plus one context line each side
+        for j in range(j1, j2):
+            line = b[j]
+            if (len(line.strip()) < SPLICE_MIN_LINE or len(line) > SPLICE_MAX_LINE
+                    or line.startswith(_SPLICE_SKIP_PREFIX)):
+                continue
+            k = i1 + (j - j1) * max(i2 - i1, 1) // max(j2 - j1, 1)
+            near = [l for l in a[max(lo_all, k - SPLICE_WINDOW):min(hi_all, k + SPLICE_WINDOW + 1)]
+                    if len(l) >= SPLICE_MIN_LINE]
+            if not any(len(l) < len(line) and _is_subsequence(l, line) for l in near):
+                continue
+            for cand in difflib.get_close_matches(line, near, n=3, cutoff=0.6):
+                mids = _splice_mid_inserts(cand, line)
+                if mids:
+                    hits.append((j + 1, mids[:3], line.strip()[:60]))
+                    break
+    return hits
+
+
+def scan_union_splices(memory_dir: Path):
+    """Gap 82: modified *.md files whose changed lines carry the union-merge signature.
+
+    Compares the WORKING TREE against HEAD. Returns [(relpath, [(lineno, inserts,
+    preview)])]; [] when the dir is not in a git work tree (nothing to diff against: the
+    test fixtures); None when the scan FAILED inside a repo. The caller must say so,
+    because a corruption detector that fails silent reads exactly like a clean tree.
+    """
+    try:
+        root = subprocess.run(["git", "-C", str(memory_dir), "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True, timeout=10)
+        if root.returncode != 0:
+            return []
+        top = Path(root.stdout.strip())
+        # Scope to the memory dir, never the enclosing repo: a fixture dir that happens to
+        # sit inside some other checkout must not scan that checkout's diff.
+        sub = os.path.relpath(Path(memory_dir).resolve(), top.resolve())
+        spec = "*.md" if sub == "." else f"{sub}/*.md"
+        names = subprocess.run(
+            ["git", "-C", str(top), "--no-optional-locks", "diff", "HEAD", "--name-only",
+             "--diff-filter=M", "-z", "--", spec],
+            capture_output=True, text=True, timeout=30)
+        if names.returncode != 0:
+            return None
+        rels = [r for r in names.stdout.split("\0")
+                if r and not r.startswith(("wt-stale-tmp/", ".obsidian/"))]
+        out = []
+        with subprocess.Popen(["git", "-C", str(top), "cat-file", "--batch"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as cat:
+            for rel in rels:
+                cat.stdin.write(f"HEAD:{rel}\n".encode())
+                cat.stdin.flush()
+                header = cat.stdout.readline().decode()
+                if header.endswith("missing\n"):
+                    continue
+                size = int(header.split()[2])
+                head = cat.stdout.read(size).decode("utf-8", "replace")
+                cat.stdout.read(1)
+                try:
+                    cur = (top / rel).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                hits = union_splice_lines(head, cur)
+                if hits:
+                    out.append((rel, hits))
+            cat.stdin.close()
+        return out
+    except Exception:
+        return None
+
+
+# ── Gap 93: protected bullets that left an injected file with no archive copy ─
+# The PreToolUse pointer gate refuses such an edit, but only for edit tools: a Bash
+# heredoc, `sed -i` or python rewrite never reaches it, and a delete committed at once
+# is gone from any HEAD diff. So this reads each carrier's recent git history, one
+# commit at a time, plus the uncommitted diff. The judgement is
+# `gaius.recentstate.pin_removals` (the hook's own rule), imported from this memory
+# dir; a carrier whose loss is now in archive/*.md or another carrier is clean.
+PIN_SCAN_DAYS = 14
+PIN_SCAN_FILES = ("MEMORY.md", "team-recent-state.md", "team-standing-gates.md",
+                  "team-app-gates.md", "team-feedback-rules.md")
+
+
+def _patch_sides(patch: str):
+    """[(rev, date, removed_text, added_text)] from `git log -p -U0` / `git diff -U0`."""
+    out, rev, date, rem, add = [], "worktree", "", [], []
+    for line in patch.split("\n"):
+        if line.startswith("\x01"):
+            if rem or add:
+                out.append((rev, date, "\n".join(rem), "\n".join(add)))
+            rev, _, date = line[1:].partition(" ")
+            rem, add = [], []
+        elif line.startswith("-") and not line.startswith("---"):
+            rem.append(line[1:])
+        elif line.startswith("+") and not line.startswith("+++"):
+            add.append(line[1:])
+    if rem or add:
+        out.append((rev, date, "\n".join(rem), "\n".join(add)))
+    return out
+
+
+def scan_pin_removals(memory_dir: Path, days: int = PIN_SCAN_DAYS):
+    """[(file, rev, date, line)] for every protected bullet removed in the last
+    ``days`` (committed or not) that has no copy in archive/*.md or any carrier.
+    [] outside a git work tree; None when the scan failed (reported, never clean)."""
+    try:
+        gdir = str(Path(memory_dir) / "gaius")
+        if gdir not in sys.path:
+            sys.path.insert(0, gdir)
+        from gaius.recentstate import GATE_FILES, pin_removals
+        root = subprocess.run(["git", "-C", str(memory_dir), "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True, timeout=10)
+        if root.returncode != 0:
+            return []
+        top = Path(root.stdout.strip())
+        sub = os.path.relpath(Path(memory_dir).resolve(), top.resolve())
+        keep = []
+        for p in sorted((Path(memory_dir) / "archive").glob("*.md")) + \
+                [Path(memory_dir) / n for n in PIN_SCAN_FILES]:
+            try:
+                keep.append(p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        keep_text = "\n".join(keep)
+        out = []
+        for name in PIN_SCAN_FILES:
+            rel = name if sub == "." else f"{sub}/{name}"
+            log = subprocess.run(
+                ["git", "-C", str(top), "--no-optional-locks", "log", f"--since={days}.days",
+                 "--format=%x01%h %ad", "--date=short", "-p", "-U0", "--no-color",
+                 "--no-renames", "--", rel], capture_output=True, text=True, timeout=60)
+            diff = subprocess.run(
+                ["git", "-C", str(top), "--no-optional-locks", "diff", "-U0", "--no-color",
+                 "HEAD", "--", rel], capture_output=True, text=True, timeout=30)
+            if log.returncode != 0 or diff.returncode != 0:
+                return None
+            every = name in GATE_FILES
+            for rev, date, rem, add in _patch_sides(diff.stdout) + _patch_sides(log.stdout):
+                for line in pin_removals(rem, add, keep_text, every_bullet=every):
+                    out.append((name, rev, date, line))
+        return out
+    except Exception:
+        return None
+
+
 # ── MEMORY.md index-gloss accretion (Gap-32 structural cure) ──────────────────
 # The byte budget catches the TOTAL but not WHERE, and the 2000-char runaway
 # check never fires on index lines (they top out ~1300-1700 chars). So the
@@ -367,11 +683,12 @@ def scan_recent_state_bullets(path: Path, threshold: int = RECENT_STATE_BULLET_W
                 in_section = True
                 continue
             if in_section and line.startswith("## "):
-                break  # next H2 ends the Recent State section
+                in_section = False
+                continue  # later dated Recent State sections must also be checked
             if in_section and line.lstrip().startswith(("-", "*")):
-                gloss = len(_LINK_TOKEN.sub("", line))
+                gloss = len(_LINK_TOKEN.sub("", line).encode("utf-8"))
                 if gloss > threshold:
-                    fat.append((i, gloss, len(line), line.lstrip()[:50]))
+                    fat.append((i, gloss, len(line.encode("utf-8")), line.lstrip()[:50]))
     except Exception:
         pass
     fat.sort(key=lambda t: -t[1])
@@ -489,6 +806,89 @@ def scan_recent_state_duplicates(path: Path, df_cap: int = DUP_DF_CAP):
             hits.append((la, lb, kind, sorted(ss), sorted(sw), pa, pb))
     hits.sort(key=lambda h: (-len(h[3]), -len(h[4])))
     return hits
+
+
+# ── PR merge-state claims in the injected files (Gap 83) ─────────────────────
+# "#N is OPEN / NOT merged / draft" is true when written and silently false at
+# merge; nothing re-reads it. 09-30 (#292): of 5 such claims across the include
+# files, 2 had been merged for days, and one sat beside its own correction in the
+# twin file. A ⛔ "do not read #N as live" is the worst form: it tells the reader
+# to disbelieve the true state. The pointer scans cannot see this (token-rich,
+# wrong value), and a blanket expiry is wrong too: the other 3 were still true.
+#
+# So this LISTS the claims for re-verification; it does not judge them. Resolving
+# `#N` to a repo is the hard part (ansible, artifact-api and service-probe all
+# have a #14), so the check stays with the reader:
+#   Forge API state/merged in the named repo. git log --grep='(#N)' sees a
+#   merge commit only — a CLOSED unmerged PR has none, so it looks still open.
+#   #294: #449/#451 closed 2026-09-03 and #473 closed 2026-08-27; #293's git-log
+#   pass reported all three unmerged and missed the close. A leading CLOSED
+#   state-word drops the claim off this list.
+#
+# Zero false positives is the bar. Replayed over ~200 committed versions of the
+# four files: 35 distinct claims, 0 false positives. Before the claim window ended
+# at a sentence break (". "), it found 7, all a state word that belonged to the
+# NEXT item ("(PR #57). OPEN: DB backups …"). A ':'-is-a-label rule was built too
+# and REMOVED: on the same replay it changed nothing the sentence break had not.
+# A claim quoted as the superseded value ("⛔ do not re-cite '#772 NOT merged'")
+# is the correction, not the claim, and is skipped.
+PR_CLAIM_FILES = ("MEMORY.md",) + tuple(sorted(INCLUDE_FILES))
+# repo-prefixed (`ansible#400`, `app-prototype#375`) or bare (`#449`); 2-4 digits
+# as in _DUP_ISSUE. `&#` excludes HTML entities.
+_PR_REF = re.compile(r"(?:(?P<repo>[A-Za-z][\w.-]*)#|(?<![\w#&])#)(?P<n>\d{2,4})\b")
+# The FIRST state word after the ref decides. Terminal words are listed so that
+# "#455 merged, … OPEN" reads as merged instead of skipping ahead to OPEN.
+_PR_STATE = re.compile(
+    r"(?<![-\w])(must NOT merge|do NOT merge|never merge|NOT merged|NOT MERGED|not merged|"
+    r"unmerged|UNMERGED|OPEN|[Oo]pen|DRAFT|[Dd]raft|MERGED|[Mm]erged|CLOSED|[Cc]losed|"
+    r"FIXED|[Ff]ixed|SHIPPED|LIVE)(?![-\w])")
+_PR_OPEN_WORDS = {"must NOT merge", "do NOT merge", "never merge", "NOT merged", "NOT MERGED",
+                  "not merged", "unmerged", "UNMERGED", "OPEN", "Open", "open",
+                  "DRAFT", "Draft", "draft"}
+# Leading form, adjacent only: "draft PR #135", "OPEN: ansible#400", "Open: #250".
+_PR_BEFORE = re.compile(r"(?<![-\w])(OPEN|[Oo]pen|DRAFT|[Dd]raft):?\s+(?:PR\s*)?[*`(]*$")
+_PR_SUPERSEDED = re.compile(r"re-?cite|[Ss]uperseded|SUPERSEDED|CORRECTED|[Rr]efuted|REFUTED")
+_RS_DATED = re.compile(r"^## Recent State \((\d{4}-\d{2}-\d{2})\)")
+
+
+def scan_pr_state_claims(memory_dir: Path):
+    """Every open/unmerged/draft/must-not-merge PR claim in MEMORY.md and the
+    @-included files. Returns [(file, lineno, ref, state, section_date)];
+    section_date is the enclosing '## Recent State (DATE)' or "". Advisory only:
+    a hit is a claim to re-verify, not a defect."""
+    out = []
+    for name in PR_CLAIM_FILES:
+        try:
+            lines = (memory_dir / name).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        date = ""
+        for i, line in enumerate(lines, 1):
+            m = _RS_DATED.match(line)
+            if m:
+                date = m.group(1)
+                continue
+            if line.startswith("## "):
+                date = ""
+            for ref in _PR_REF.finditer(line):
+                repo = ref.group("repo") or ""
+                if repo.upper() == "PR":   # "PR#114" names no repo
+                    repo = ""
+                tail = re.split(r"[#;·→|]|\.\s", line[ref.end():ref.end() + 40], maxsplit=1)[0]
+                st = _PR_STATE.search(tail)
+                state = st.group(1) if st else ""
+                if state and state not in _PR_OPEN_WORDS:
+                    continue
+                if not state:
+                    before = _PR_BEFORE.search(line[max(0, ref.start() - 20):ref.start()])
+                    if not before:
+                        continue
+                    state = before.group(1)
+                ctx = line[max(0, ref.start() - 80):ref.start()] + line[ref.end():ref.end() + 60]
+                if _PR_SUPERSEDED.search(ctx):
+                    continue
+                out.append((name, i, f"{repo}#{ref.group('n')}", state, date))
+    return out
 
 
 # ── MEMORY.md pointer resolution (Gap-42 structural cure) ────────────────────
@@ -663,16 +1063,73 @@ def _anchor_present(anchor: str, path: Path) -> bool:
     return False
 
 
+# ── Gap 69: the out-of-tree prose guard ──────────────────────────────────────
+# RE_TICK claims ANY backticked token, so prose naming a document that lives
+# elsewhere on the box ("fix `Jay_Kubo_master-v10-STE100.md` at the SOURCE") was
+# reported as pointer rot forever. §Pointer rot fixes this scanner's bar at ZERO
+# false positives — it deliberately accepts false negatives — so a standing FP
+# inverts the design contract and trains readers to skim the one automated
+# control that catches class-(a) rot.
+#
+# Bounded three ways so this can never become an arbitrary filesystem probe:
+# a fixed root list (never $HOME itself), a depth cut, and a hard name cap.
+_OOT_ROOTS = ("Documents", "Public", "Projects")
+_OOT_MAXDEPTH = 2          # ~/Documents/resume/Jay_Kubo_master-v10-STE100.md == 2
+_OOT_CAP = 4000
+
+
+@functools.lru_cache(maxsize=1)
+def _out_of_tree_md_names():
+    """Basenames of *.md files living OUTSIDE the memory root, under a fixed root
+    list at bounded depth. Built LAZILY: only a bare-basename tick pointer that
+    already resolved 'dangling' ever calls this, so the walk is off the hot path
+    (today that is exactly one token per run)."""
+    names, home = set(), Path.home()
+    for rel in _OOT_ROOTS:
+        base = home / rel
+        if not base.is_dir():
+            continue
+        base_depth = len(base.parts)
+        for dirpath, dirnames, filenames in os.walk(base):
+            if len(Path(dirpath).parts) - base_depth >= _OOT_MAXDEPTH:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for fn in filenames:
+                if fn.endswith(".md"):
+                    names.add(fn)
+                    if len(names) >= _OOT_CAP:
+                        return frozenset(names)
+    return frozenset(names)
+
+
+def _is_out_of_tree_prose(raw: str) -> bool:
+    """True when a backticked `.md` token is a BARE BASENAME naming a real file
+    outside the memory root — prose about a document elsewhere, not a pointer.
+
+    Deliberately narrow. A slashed target is NEVER eligible, so a genuinely
+    rotted `project/foo.md` can never be silenced here, and only RE_TICK matches
+    are offered to it — RE_MD_LINK and RE_ARROW_BARE, the real pointer syntaxes,
+    stay fully strict."""
+    if "/" in raw or not raw.endswith(".md"):
+        return False
+    return raw in _out_of_tree_md_names()
+
+
 def _extract_pointers(line: str):
-    """[(start, end, target)] — extractors applied in precedence order, with
-    overlapping spans dropped so a link target is not re-read as a bare path."""
+    """[(start, end, target, syntax)] — extractors applied in precedence order,
+    with overlapping spans dropped so a link target is not re-read as a bare path.
+
+    `syntax` is 'link' | 'arrow' | 'tick', the producing regex. Only 'tick' is a
+    prose-shaped match (RE_TICK claims any backticked token), so only 'tick' is
+    eligible for the out-of-tree guard in scan_pointer_resolution."""
     found = []
-    for rx in (RE_MD_LINK, RE_ARROW_BARE, RE_TICK):
+    for rx, syntax in ((RE_MD_LINK, "link"), (RE_ARROW_BARE, "arrow"), (RE_TICK, "tick")):
         for m in rx.finditer(line):
             s, e = m.span("target")
-            if any(s < pe and ps < e for ps, pe, _ in found):
+            if any(s < pe and ps < e for ps, pe, _, _ in found):
                 continue
-            found.append((s, e, m.group("target")))
+            found.append((s, e, m.group("target"), syntax))
     found.sort()
     return found
 
@@ -697,7 +1154,7 @@ def scan_pointer_resolution(memory_dir: Path):
     except (OSError, RuntimeError):
         return []
 
-    names = os.environ.get("MNEMOSYNE_POINTER_FILES", "MEMORY.md")
+    names = os.environ.get("MNEMOSYNE_POINTER_FILES", ",".join(RECENT_STATE_FILES))
     findings, seen = [], set()
     for name in [n.strip() for n in names.split(",") if n.strip()]:
         path = root / name
@@ -713,10 +1170,14 @@ def scan_pointer_resolution(memory_dir: Path):
             if not pointers:
                 continue
             resolved = []
-            for s, e, raw in pointers:
+            for s, e, raw, syntax in pointers:
                 kind, payload = _resolve_pointer(raw, root)
                 resolved.append((e, raw, kind, payload))
                 if kind == "dangling":
+                    # Gap 69: prose naming a real document outside the tree is not
+                    # rot. Tick-only + bare-basename-only, so slashed rot still fires.
+                    if syntax == "tick" and _is_out_of_tree_prose(raw):
+                        continue
                     findings.append((name, i, "dangling", raw,
                                      "no such file under the memory root"))
                 elif kind == "ambiguous":
@@ -816,7 +1277,7 @@ def scan_pointer_content(memory_dir: Path):
     except (OSError, RuntimeError):
         return []
 
-    names = os.environ.get("MNEMOSYNE_POINTER_FILES", "MEMORY.md")
+    names = os.environ.get("MNEMOSYNE_POINTER_FILES", ",".join(RECENT_STATE_FILES))
     findings = []
     for name in [n.strip() for n in names.split(",") if n.strip()]:
         path = root / name
@@ -832,7 +1293,7 @@ def scan_pointer_content(memory_dir: Path):
             if len(idents) < 2:                       # too fragile to judge on one
                 continue
             targets, unread = [], False
-            for _s, _e, raw in _extract_pointers(line):
+            for _s, _e, raw, _syntax in _extract_pointers(line):
                 kind, payload = _resolve_pointer(raw, root)
                 if kind == "ok" and payload is not None:
                     if payload.is_file():
@@ -1183,7 +1644,7 @@ def gated_files(memory_dir: Path) -> list:
     skip_root = {"MEMORY.md", "common.md", "RULES.md"}
     for p in sorted(memory_dir.glob("*.md")):
         if p.name not in skip_root:
-            _add(p.name, p, "other")
+            _add(p.name, p, "include" if p.name in INCLUDE_FILES else "other")
     domain_dir = memory_dir / "domain"
     if domain_dir.is_dir():
         for p in sorted(domain_dir.glob("*.md")):
@@ -1349,8 +1810,11 @@ def cmd_health(memory_dir: Path, args: list):
     reds    = [v for v in verdicts if v[1] == RED_RANK]
     yellows = [v for v in verdicts if v[1] == YELLOW_RANK]
     mem_gloss = scan_index_gloss(_mem) if _mem.exists() else []
-    rs_gloss = scan_recent_state_bullets(_mem) if _mem.exists() else []
-    rs_dupes = scan_recent_state_duplicates(_mem) if _mem.exists() else []
+    rs_gloss = [(name, *hit) for name in RECENT_STATE_FILES
+                for hit in scan_recent_state_bullets(memory_dir / name)]
+    rs_dupes = [(name, *hit) for name in RECENT_STATE_FILES
+                for hit in scan_recent_state_duplicates(memory_dir / name)]
+    pr_claims = scan_pr_state_claims(memory_dir)
     idx_incomplete = scan_index_completeness(memory_dir)
     # Blocking rows come from ONE builder for both output modes (Gap 65). Pass the scan
     # in so a single health run cannot report two different trees to its two consumers.
@@ -1359,6 +1823,9 @@ def cmd_health(memory_dir: Path, args: list):
     ptr_empty = scan_pointer_content(memory_dir)
     ungated_over, ungated_totals = scan_ungated_trees(memory_dir)
     overview_hdr = scan_overview_header(memory_dir)
+    idx_entries = scan_index_entry_sizes(memory_dir)
+    splices = scan_union_splices(memory_dir)
+    pin_lost = scan_pin_removals(memory_dir)
     try:
         sq = scan_summary_queue()
     except Exception:
@@ -1390,28 +1857,36 @@ def cmd_health(memory_dir: Path, args: list):
     if rs_gloss:
         print(f"{YELLOW}⚡  {len(rs_gloss)} Recent State bullet(s) >{RECENT_STATE_BULLET_WARN}B "
               f"non-link gloss (a fact outgrew the changelog — home it in a project/domain "
-              f"file + leave a pointer, or `gaius recent-roll` evicts it once done):{RESET}")
-        for lineno, gloss, total, preview in rs_gloss:
-            print(f"   MEMORY.md:{lineno}  {gloss}B gloss / {total}B line  {preview}…")
+              f"file + leave a pointer; unpinned, homed bullets can be rolled):{RESET}")
+        for name, lineno, gloss, total, preview in rs_gloss:
+            print(f"   {name}:{lineno}  {gloss}B gloss / {total}B line  {preview}…")
     if rs_dupes:
         print(f"{YELLOW}⚡  {len(rs_dupes)} changelog bullet pair(s) cite the SAME event "
               f"(Gap-43 duplication — two sessions wrote one event twice; this is the "
               f"dominant byte-growth vector. MERGE them, never delete: each usually "
               f"carries a detail the other lacks):{RESET}")
-        for la, lb, kind, ss, sw, pa, pb in rs_dupes:
+        for name, la, lb, kind, ss, sw, pa, pb in rs_dupes:
             shared = ", ".join(ss + sw[:4])
-            print(f"   MEMORY.md:{la} ~ :{lb}  [{kind}] shared: {shared}")
+            print(f"   {name}:{la} ~ :{lb}  [{kind}] shared: {shared}")
             print(f"      :{la}  {pa}…")
             print(f"      :{lb}  {pb}…")
+    if pr_claims:
+        # Uncoloured on purpose: a still-true claim lists every run, and a
+        # permanent ⚡ trains the reader to skip the section.
+        print(f"ℹ  {len(pr_claims)} PR merge-state claim(s) in injected files (Gap 83 — "
+              f"true when written, silently false at merge; re-verify before trusting: "
+              f"forge API state/merged in the named repo — git log --grep cannot see a close):")
+        for name, lineno, ref, state, date in pr_claims:
+            print(f"   {name}:{lineno}  {ref} [{state}]" + (f"  ({date})" if date else ""))
     if ptr_rot:
-        print(f"{YELLOW}⚡  {len(ptr_rot)} MEMORY.md pointer(s) do not resolve "
+        print(f"{YELLOW}⚡  {len(ptr_rot)} index/recent-state pointer(s) do not resolve "
               f"(Gap-42 pointer rot — a pointer is a CLAIM about another file and "
               f"rots independently of its bullet; repair the path or re-home the "
               f"fact, do not just delete the arrow):{RESET}")
         for relfile, lineno, kind, target, detail in ptr_rot:
             print(f"   {relfile}:{lineno}  {kind}: {target} — {detail}")
     if ptr_empty:
-        print(f"{YELLOW}⚡  {len(ptr_empty)} MEMORY.md pointer(s) RESOLVE but the target "
+        print(f"{YELLOW}⚡  {len(ptr_empty)} index/recent-state pointer(s) RESOLVE but the target "
               f"does not contain the fact (Gap-42 class (a) — the bullet was compressed "
               f"behind an arrow before it was homed; promote the content, then compress):{RESET}")
         for relfile, lineno, idents, rels, preview in ptr_empty:
@@ -1471,6 +1946,46 @@ def cmd_health(memory_dir: Path, args: list):
                   f"It is a CHAIN, not a fact:{RESET}")
             print(f"     roll it into specs/system-overview-changelog.md and leave ONE compact "
                   f"entry. Extract with sed, never Read — this line can blow a context window.")
+    if idx_entries:
+        print(f"{YELLOW}⚡  {len(idx_entries)} troubleshooting/INDEX.md line(s) "
+              f">{INDEX_ENTRY_WARN}B (Gap-72 per-entry accretion — the detail "
+              f"belongs in the linked file; the INDEX is a hook. ⛔ not the "
+              f"600 B MEMORY.md bar; project/ and feedback/ are hub/catalog "
+              f"rows and are excluded):{RESET}")
+        for lineno, nbytes, preview in idx_entries[:8]:
+            print(f"   troubleshooting/INDEX.md:{lineno}  {nbytes}B  {preview}…")
+        if len(idx_entries) > 8:
+            print(f"   … +{len(idx_entries) - 8} more over {INDEX_ENTRY_WARN}B")
+    # Two separate ifs, not if/elif: test-install-drift.sh checks the FIRST banner of each
+    # top-level if against mnemos-audit's DRIFT_PAT, so an elif banner is never checked.
+    if splices is None:
+        print(f"{YELLOW}⚡  union-merge splice scan DID NOT RUN (Gap 82: a git call failed "
+              f"inside the memory repo). Not a clean result: nothing was checked.{RESET}")
+    if splices:
+        nlines = sum(len(h) for _, h in splices)
+        print(f"{YELLOW}⚡  {nlines} line(s) in {len(splices)} file(s) carry the union-merge "
+              f"SPLICE signature vs HEAD (Gap 82: a HEAD line survives inside the new line "
+              f"with text glued in mid-word: the LiveSync \"Concat both\" shape). Read each "
+              f"line; restore from HEAD + re-apply the legit edits. See "
+              f"troubleshooting/livesync-concat-resolution-corrupts-the-vault.md:{RESET}")
+        for rel, hits in splices[:8]:
+            lineno, mids, preview = hits[0]
+            more = f" (+{len(hits) - 1} more)" if len(hits) > 1 else ""
+            print(f"   {rel}:{lineno}  inserted {mids}  {preview}…{more}")
+        if len(splices) > 8:
+            print(f"   … +{len(splices) - 8} more file(s)")
+    if pin_lost is None:
+        print(f"{YELLOW}⚡  pinned-bullet removal scan DID NOT RUN (Gap 93: a git call or the "
+              f"gaius.recentstate import failed). Not a clean result: nothing was checked.{RESET}")
+    if pin_lost:
+        print(f"{YELLOW}⚡  {len(pin_lost)} pinned/gate bullet(s) left an injected file in the last "
+              f"{PIN_SCAN_DAYS} days with no copy in archive/*.md or another injected file (Gap 93: "
+              f"an eviction is J's call AND an archive; append each verbatim to "
+              f"archive/recent-state-<YYYY-MM>.md):{RESET}")
+        for name, rev, date, line in pin_lost[:8]:
+            print(f"   {name}  {rev} {date}  {line[:110]}…")
+        if len(pin_lost) > 8:
+            print(f"   … +{len(pin_lost) - 8} more")
     if byte_yellow:
         print(f"{YELLOW}⚡  MEMORY.md over the {BYTE_WARN // 1024}KB injection-budget warn "
               f"— compress.{RESET}")
@@ -1485,7 +2000,7 @@ def cmd_health(memory_dir: Path, args: list):
             and not byte_red and not byte_yellow and not mem_gloss
             and not rs_gloss and not rs_dupes and not idx_incomplete and not ptr_rot
             and not ptr_empty and not ungated_over and not sq_alert
-            and not overview_hdr):
+            and not overview_hdr and not idx_entries and splices == [] and pin_lost == []):
         print(f"{GREEN}✓  All files within threshold.{RESET}")
     print()
 

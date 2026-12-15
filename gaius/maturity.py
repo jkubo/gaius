@@ -24,6 +24,9 @@ except ImportError:  # pragma: no cover
     yaml = None
 
 # imports from gaius._core (shared hub) — circular-by-design, see ARCHITECTURE.md
+from gaius.evidence import (
+    NO_DECAY_PROVENANCES, REVIEW_STATE_WEIGHT, evidence_age_days, parse_time, review_weight, support_counts,
+)
 from gaius._core import (
     init_db, load_domain_specs, DOMAIN_KEYWORDS, READINESS_THRESHOLDS,
     DEFAULT_READINESS, route_domains, SPECS_DIR, HAS_YAML,
@@ -42,11 +45,8 @@ PROVENANCE_WEIGHT = {
     "human_reviewed":      1.0,
 }
 
-# Provenances exempt from time decay (permanent records)
-NO_DECAY_PROVENANCES = frozenset(["finding", "procedure"])
-
 OUTCOME_MODIFIER = {
-    "confirmed":      1.2,
+    "confirmed":      1.0,   # unverified legacy outcome label
     "open_question":  0.7,
     "refuted":        0.3,
     None:             1.0,
@@ -54,8 +54,8 @@ OUTCOME_MODIFIER = {
 
 MATURITY_BOOTSTRAP_MIN = 20   # need at least this many facts to compute score
 
-# Cross-model confirmation multiplier — applied when the same signal unit has been
-# independently confirmed by agents on architecturally distinct model families.
+# Multiple sessions and model families provide a diversity signal. Their
+# sources may be correlated, so never treat that signal as verification.
 # Three-tier hierarchy:
 #   single-session baseline  <  cold-start same-model convergence  <  cross-model (this)
 # Configurable: adjust here without touching scoring logic.
@@ -69,42 +69,26 @@ SOURCE_RELIABILITY = {
     "domain":     1.2,   # curated domain/*.md files
 }
 
-# Review-state → inject-rank multiplier (registry; the canonical source consumed by
-# the landscape ranker's review-state penalty). The human review verb is empirically
-# DEAD (1 of ~17,637 injectable facts ever human-confirmed, verified 2026-07-21), so
-# review_state is a QUALITY signal, not a human gate:
-#   auto            1.0  — de-facto default injectable tier
-#   confirmed       1.0  — human-confirmed (rare); no extra inject boost (removal verb is 'reject')
-#   pending         0.6  — low-confidence / contradiction-flagged at ingest; still injects, demoted
-#   deferred        0.6  — reviewer punted; MUST keep the penalty (punting must not REWARD a shaky fact)
-#   agent-reviewed  0.6  — machine-drained from the pending queue by the mnemos surgeon.
-#       Weighted ≤ auto and NEVER above pending: an LLM with a completion incentive and no
-#       live-state access would rubber-stamp contradiction-flagged facts upward, so until
-#       outcome-grounding lands, agent-review is queue-hygiene + reject only — never a rank boost.
-# Any state absent here (or NULL) ranks at 1.0 (unpenalized), so this table is additive:
-# no fact carries review_state='agent-reviewed' until the opt-in `gaius agent-review` verb
-# sets it, so the new row is INERT on today's corpus (default-off by construction).
-REVIEW_STATE_WEIGHT = {
-    "auto":           1.0,
-    "confirmed":      1.0,
-    "pending":        0.6,
-    "deferred":       0.6,
-    "agent-reviewed": 0.6,
-}
+# Keep analytics and both score writers on the same evidence columns. Raw
+# confirmation_count survives for compatibility with historical exports only.
+_EVIDENCE_COLUMNS = (
+    "domain, confirmation_count, provenance, outcome, first_seen, last_seen, "
+    "model_families, source, sessions, fact_type, human_reviewed_at, confidence_source, "
+    "last_verified_at, last_verification_result, conflict_with, review_state, is_inference"
+)
+_ACTIVE = ("tombstoned_at IS NULL AND COALESCE(outcome, '') != 'rejected' "
+           "AND COALESCE(review_state, '') != 'rejected'")
+
+
+def _maturity_rows(conn):
+    return conn.execute(
+        f"SELECT {_EVIDENCE_COLUMNS} FROM facts WHERE {_ACTIVE} "
+        "AND COALESCE(training_excluded, 0) = 0 ORDER BY domain"
+    ).fetchall()
 
 
 def _maturity_score(facts: list[dict], decay_rate: float = 0.005) -> float:
-    """Compute a [0,1] maturity score for a list of fact rows.
-
-    Formula: sum(confirmation_count × decay × provenance_weight × outcome_modifier × cross_model)
-             ──────────────────────────────────────────────────────────────────────────────────────
-             total_facts
-
-    decay = exp(-rate × age_days), where age_days is days since first_seen.
-    cross_model = CROSS_MODEL_MULTIPLIER when model_families has 2+ distinct families,
-                  1.0 otherwise.
-    """
-    import math
+    """Average bounded per-fact support. No one row can mature a domain."""
     now = datetime.now(timezone.utc)
     total = len(facts)
     if total < MATURITY_BOOTSTRAP_MIN:
@@ -112,35 +96,19 @@ def _maturity_score(facts: list[dict], decay_rate: float = 0.005) -> float:
 
     weighted_sum = 0.0
     for row in facts:
-        conf  = max(1, row["confirmation_count"])
-        prov_key = row["provenance"] if row["provenance"] else "automated"
-        prov  = PROVENANCE_WEIGHT.get(prov_key, 0.5)
-        out   = OUTCOME_MODIFIER.get(row["outcome"], 1.0)
-        try:
-            first_seen = datetime.fromisoformat(row["first_seen"])
-            if first_seen.tzinfo is None:
-                first_seen = first_seen.replace(tzinfo=timezone.utc)
-            age_days = (now - first_seen).total_seconds() / 86400
-        except (TypeError, ValueError):
-            age_days = 0.0
-        # Exempt certain provenances from time decay (permanent records)
-        if prov_key in NO_DECAY_PROVENANCES:
-            decay = 1.0
-        else:
-            decay = math.exp(-decay_rate * age_days)
-        # Cross-model confirmation multiplier
-        try:
-            families = json.loads(row["model_families"] or '["claude"]')
-            cross_mult = CROSS_MODEL_MULTIPLIER if len(set(families)) >= 2 else 1.0
-        except (TypeError, ValueError, KeyError):
-            cross_mult = 1.0
-        # Source reliability (G1: discount autonomous, boost curated)
+        sessions, diverse = support_counts(row)
+        prov_key = row["provenance"] or "automated"
+        prov = PROVENANCE_WEIGHT.get(prov_key, 0.5)
+        out = OUTCOME_MODIFIER.get(row["outcome"], 1.0)
+        age = evidence_age_days(row, now)
+        decay = volatility_recency(prov_key, row["fact_type"], age, decay_rate,
+                                   inferred=row["is_inference"])
+        cross_mult = CROSS_MODEL_MULTIPLIER if diverse else 1.0
         source_mult = SOURCE_RELIABILITY.get(row["source"] or "human", 1.0)
-        weighted_sum += conf * decay * prov * out * cross_mult * source_mult
-
-    raw = weighted_sum / total
-    # Normalise to [0,1]: clamp rather than divide (avoids requiring a max baseline)
-    return min(1.0, raw)
+        # Bound support before freshness, so many sightings cannot cancel decay.
+        support = sessions * prov * cross_mult * source_mult
+        weighted_sum += min(1.0, support) * out * decay * review_weight(row)
+    return weighted_sum / total
 
 
 def cmd_maturity(args):
@@ -155,10 +123,7 @@ def cmd_maturity(args):
     domain_specs = load_domain_specs()
 
     # Fetch all facts grouped by domain (exclude training_excluded facts)
-    rows = conn.execute(
-        "SELECT domain, confirmation_count, provenance, outcome, first_seen, model_families, source FROM facts WHERE COALESCE(training_excluded, 0) = 0 ORDER BY domain"
-    ).fetchall()
-
+    rows = _maturity_rows(conn)
     by_domain: dict[str, list] = {}
     for row in rows:
         by_domain.setdefault(row["domain"], []).append(row)
@@ -218,7 +183,7 @@ def cmd_readiness(args):
     conn = init_db()
     
     # Query domain scores
-    rows = conn.execute("SELECT domain, confirmation_count, provenance, outcome, first_seen, model_families FROM facts ORDER BY domain").fetchall()
+    rows = _maturity_rows(conn)
     by_domain = {}
     for row in rows:
         by_domain.setdefault(row["domain"], []).append(row)
@@ -273,9 +238,7 @@ def cmd_snapshot(args):
     parsed = parser.parse_args(args)
 
     conn = init_db()
-    rows = conn.execute(
-        "SELECT domain, confirmation_count, provenance, outcome, first_seen, model_families, source FROM facts ORDER BY domain"
-    ).fetchall()
+    rows = _maturity_rows(conn)
     by_domain = {}
     for row in rows:
         by_domain.setdefault(row["domain"], []).append(row)
@@ -327,19 +290,15 @@ def cmd_snapshot(args):
         for row in facts:
             prov_key = row["provenance"] if row["provenance"] else "automated"
             provenance_counts[prov_key] = provenance_counts.get(prov_key, 0) + 1
-            total_conf += max(1, row["confirmation_count"])
+            support, diverse = support_counts(row)
+            total_conf += support
+            cross_model_count += int(diverse)
             try:
                 fs = datetime.fromisoformat(row["first_seen"])
                 if fs.tzinfo is None:
                     fs = fs.replace(tzinfo=timezone.utc)
                 total_age += (now_snap - fs).total_seconds() / 86400
             except (TypeError, ValueError):
-                pass
-            try:
-                families = json.loads(row["model_families"] or '["claude"]')
-                if len(set(families)) >= 2:
-                    cross_model_count += 1
-            except (TypeError, ValueError, KeyError):
                 pass
 
         domains_out.append({
@@ -376,10 +335,10 @@ def cmd_snapshot(args):
 
 
 def cmd_governor(args):
-    """Show knowledge gap analysis: which principals have confirmed which facts.
+    """Show which principals have recorded which facts.
 
     Four states per fact:
-      both-confirm   — both principals confirmed (high confidence)
+      both-confirm   — both principals have recorded a sighting
       primary-only   — only principal-a confirmed (gap: principal-b hasn't seen this)
       secondary-only — only principal-b confirmed (gap: principal-a hasn't seen this)
       both-disagree  — reserved; requires content comparison (TBD)
@@ -411,7 +370,7 @@ def cmd_governor(args):
         sql = f"""
             SELECT domain, fact_key, fact_text, principals, confirmation_count, score
             FROM facts
-            WHERE (outcome IS NULL OR outcome != 'rejected')
+            WHERE {_ACTIVE}
             {domain_clause}
             AND {where_clause}
             ORDER BY domain, score DESC
@@ -419,19 +378,13 @@ def cmd_governor(args):
         """
         return conn.execute(sql, domain_params + params + (parsed.limit,)).fetchall()
 
+    # Principal names are data. Match a literal JSON string, including
+    # embedded quotes and SQL wildcard characters, with bound parameters.
+    pair = (json.dumps(pa), json.dumps(pb))
     states = {
-        "both-confirm": (
-            f"principals LIKE '%\"{pa}\"%' AND principals LIKE '%\"{pb}\"%'",
-            ()
-        ),
-        "primary-only": (
-            f"principals LIKE '%\"{pa}\"%' AND principals NOT LIKE '%\"{pb}\"%'",
-            ()
-        ),
-        "secondary-only": (
-            f"principals NOT LIKE '%\"{pa}\"%' AND principals LIKE '%\"{pb}\"%'",
-            ()
-        ),
+        "both-confirm": ("instr(principals, ?) > 0 AND instr(principals, ?) > 0", pair),
+        "primary-only": ("instr(principals, ?) > 0 AND instr(principals, ?) = 0", pair),
+        "secondary-only": ("instr(principals, ?) = 0 AND instr(principals, ?) > 0", pair),
     }
 
     if parsed.state:
@@ -443,7 +396,7 @@ def cmd_governor(args):
         rows = fetch_state(state_label, where, params)
         count_sql = f"""
             SELECT COUNT(*) FROM facts
-            WHERE (outcome IS NULL OR outcome != 'rejected')
+            WHERE {_ACTIVE}
             {domain_clause}
             AND {where}
         """
@@ -462,8 +415,7 @@ def cmd_governor(args):
                 print(f"    {row['fact_text'][:120]}")
 
     print()
-    print("Note: both-disagree state requires content comparison — not yet implemented.")
-    print("Open question per council: route automatically to council log or surface to governors first?")
+    print("Principal overlap indicates recorded sightings. Verify claims independently.")
 
 
 def cmd_route(args):
@@ -505,35 +457,33 @@ from gaius.kg import kg_index_fact, refresh_entity_domains  # noqa: E402  (kg pr
 from gaius.extract import _seeded_score  # noqa: E402
 
 
-def volatility_recency(prov_key: str, fact_type: str, age_days: float, rate: float) -> float:
-    """Recency factor honoring the fact_type volatility axis (2026-07-03).
+def volatility_recency(prov_key: str, fact_type: str, age_days: float | None,
+                       rate: float, *, inferred=False) -> float:
+    """Stored-score recency follows the ranker's volatility precedence.
 
-    Precedence: an explicit `live` rating wins over provenance — a fact a session
-    deliberately marked as volatile state MUST decay fast enough to force
-    re-verification (3x rate ≈ half-life ~12 days at the default 0.02/day).
-    `structural` facts are design-level and do not decay, same as the no-decay
-    provenances. Everything else keeps the standard rate.
+    These commands use the operator-configurable rate rather than the fixed
+    half-lives in search. Unknown ages have half weight on decaying paths.
     """
-    if fact_type == "live":
-        return math.exp(-rate * 3.0 * age_days)
-    if prov_key in NO_DECAY_PROVENANCES or fact_type == "structural":
+    if inferred in (True, 1, "1") or fact_type == "live":
+        rate *= 3.0
+    elif prov_key in NO_DECAY_PROVENANCES or fact_type in ("structural", "procedure", "finding"):
         return 1.0
-    return math.exp(-rate * age_days)
+    return math.exp(-rate * age_days) if age_days is not None else 0.5
 
 
 def cmd_decay(args):
     """Apply time-based score decay to all facts.
 
-    Facts decay based on days since last_seen. High-confirmation and
-    recently-seen facts keep high scores. Old single-confirmation facts
+    Facts decay from first observation or credible review. Dates of repeated
+    mentions only affect the opt-in retirement TTL. Old single-confirmation facts
     decay toward a floor (never fully zero — historical value persists).
 
     Designed to run nightly via gaius-nightly-sync.
 
     Score formula:
         base = max(provenance_weight × source_reliability × cross_model, content_seed) × outcome_modifier
-        recency = exp(-decay_rate × days_since_last_seen)
-        confirmation_boost = min(log2(confirmation_count + 1), 3.0) / 3.0
+        recency = exp(-decay_rate × days_since_evidence)
+        confirmation_boost = min(log2(distinct_sessions + 1), 3.0) / 3.0
         score = clamp(base × (0.3 + 0.7 × recency) × (0.5 + 0.5 × confirmation_boost), FLOOR, 1.0)
 
     Floor = 0.1 (facts never fully disappear from inject results).
@@ -550,8 +500,8 @@ def cmd_decay(args):
     parser.add_argument("--floor", type=float, default=0.1,
                         help="Minimum score floor (default: 0.1)")
     parser.add_argument("--live-ttl-days", type=float, default=0.0,
-                        help="Soft-tombstone fact_type='live' facts whose last_seen is older "
-                             "than N days (0 = disabled; env: GAIUS_LIVE_TTL_DAYS). "
+                        help="Soft-tombstone live facts last seen and last checked over N "
+                             "days ago (0 = disabled; env: GAIUS_LIVE_TTL_DAYS). "
                              "⚠ NO liveness re-check — retires on age alone, so use a "
                              "conservative (large) value.")
     parsed = parser.parse_args(args)
@@ -562,7 +512,7 @@ def cmd_decay(args):
     floor = parsed.floor
     # Item 4 (flag-gated, DEFAULT-OFF): resolve the 'live' TTL. Explicit flag (>0) wins,
     # else env GAIUS_LIVE_TTL_DAYS, else disabled. Disabled = the tombstone branch below
-    # never fires → decay is byte-identical to prior behavior.
+    # never fires.
     live_ttl_days = parsed.live_ttl_days
     if live_ttl_days <= 0:
         try:
@@ -573,9 +523,7 @@ def cmd_decay(args):
     tombstones: list = []
 
     facts = conn.execute(
-        "SELECT id, domain, fact_key, fact_text, score, confirmation_count, provenance, "
-        "outcome, first_seen, last_seen, model_families, source, fact_type "
-        "FROM facts WHERE tombstoned_at IS NULL"
+        f"SELECT id, fact_key, fact_text, score, {_EVIDENCE_COLUMNS} FROM facts WHERE {_ACTIVE}"
     ).fetchall()
 
     updates = []
@@ -588,12 +536,8 @@ def cmd_decay(args):
         out = OUTCOME_MODIFIER.get(fact["outcome"], 1.0)
         source_mult = SOURCE_RELIABILITY.get(fact["source"] or "human", 1.0)
 
-        # Cross-model multiplier
-        try:
-            families = json.loads(fact["model_families"] or '["claude"]')
-            cross_mult = CROSS_MODEL_MULTIPLIER if len(set(families)) >= 2 else 1.0
-        except (TypeError, ValueError):
-            cross_mult = 1.0
+        conf, diverse = support_counts(fact)
+        cross_mult = CROSS_MODEL_MULTIPLIER if diverse else 1.0
 
         # Content-seeded floor: an incident/postmortem fact must not score like
         # boilerplate just because both are auto-mined. Deterministic (regex on
@@ -601,31 +545,20 @@ def cmd_decay(args):
         seed = _seeded_score(fact["fact_text"] or "")
         base = max(prov * source_mult * cross_mult, seed) * out
 
-        # Recency decay based on last_seen (not first_seen)
-        try:
-            last_seen = datetime.fromisoformat(fact["last_seen"])
-            if last_seen.tzinfo is None:
-                last_seen = last_seen.replace(tzinfo=timezone.utc)
-            age_days = (now - last_seen).total_seconds() / 86400
-        except (TypeError, ValueError):
-            age_days = 30.0  # unknown → assume moderately old
+        evidence_age = evidence_age_days(fact, now)
+        recency = volatility_recency(prov_key, fact["fact_type"], evidence_age, rate,
+                                     inferred=fact["is_inference"])
 
-        recency = volatility_recency(prov_key, fact["fact_type"], age_days, rate)
-
-        # Item 4 (flag-gated, DEFAULT-OFF): soft-tombstone stale 'live' facts.
-        # 'live' facts are volatile state snapshots (3x decay) that today only ever
-        # decay to the 0.1 floor and keep injecting FOREVER. When the TTL is enabled a
-        # 'live' fact older than it (by last_seen age) is soft-tombstoned below —
-        # tombstoned_at + tombstone_reason set, RESTORABLE, never DELETEd.
-        # ⚠ RISK: there is NO liveness RE-CHECK — a still-true 'live' guardrail can be
-        # retired mid-window purely on age. That is why this is DEFAULT-OFF, fires only
-        # when the flag is EXPLICITLY set, and should use a conservative (large) TTL.
-        if live_ttl_enabled and (fact["fact_type"] or "") == "live" and age_days > live_ttl_days:
-            tombstones.append(fact["id"])
-            continue  # retiring this fact — skip its score recompute
+        # Retirement is opt-in. A recent sighting or successful check
+        # protects a live claim. Unknown dates cannot establish expiry.
+        if live_ttl_enabled and fact["fact_type"] == "live":
+            seen = parse_time(fact["last_seen"])
+            if (seen and (now - seen).total_seconds() / 86400 > live_ttl_days
+                    and evidence_age is not None and evidence_age > live_ttl_days):
+                tombstones.append((fact["id"], fact["last_seen"], fact["last_verified_at"]))
+                continue
 
         # Confirmation boost (log scale, capped at 3.0)
-        conf = max(1, fact["confirmation_count"])
         conf_boost = min(math.log2(conf + 1), 3.0) / 3.0
 
         # Final score
@@ -664,9 +597,12 @@ def cmd_decay(args):
         now_iso = now.isoformat()
         tomb_reason = (f"live-ttl: last_seen age > {live_ttl_days:g}d "
                        f"(gaius decay; no liveness re-check)")
-        conn.executemany(
-            "UPDATE facts SET tombstoned_at = ?, tombstone_reason = ? WHERE id = ?",
-            [(now_iso, tomb_reason, fid) for fid in tombstones])
+        # A review/import may have refreshed the fact while computing scores.
+        retired = conn.executemany(
+            "UPDATE facts SET tombstoned_at = ?, tombstone_reason = ? WHERE id = ? "
+            "AND tombstoned_at IS NULL AND fact_type='live' AND last_seen IS ? "
+            "AND last_verified_at IS ?",
+            [(now_iso, tomb_reason, *row) for row in tombstones])
 
     if updates:
         conn.executemany("UPDATE facts SET score = ? WHERE id = ?", updates)
@@ -680,7 +616,7 @@ def cmd_decay(args):
            f"↑{buckets['raised']} raised, ↓{buckets['decayed']} decayed, "
            f"={buckets['unchanged']} unchanged")
     if tombstones:
-        msg += f", ⚰{len(tombstones)} live-TTL tombstoned"
+        msg += f", ⚰{retired.rowcount} live-TTL tombstoned"
     print(msg)
 
 
@@ -732,9 +668,7 @@ def cmd_rescore(args):
     floor = parsed.floor
 
     facts = conn.execute(
-        "SELECT id, domain, fact_type, fact_key, fact_text, score, confirmation_count, provenance, "
-        "outcome, first_seen, last_seen, model_families, source "
-        "FROM facts WHERE tombstoned_at IS NULL"
+        f"SELECT id, fact_key, fact_text, score, {_EVIDENCE_COLUMNS} FROM facts WHERE {_ACTIVE}"
     ).fetchall()
 
     updates = []
@@ -758,31 +692,19 @@ def cmd_rescore(args):
         # Source reliability
         source_mult = SOURCE_RELIABILITY.get(fact["source"] or "human", 1.0)
 
-        # Cross-model multiplier
-        try:
-            families = json.loads(fact["model_families"] or '["claude"]')
-            cross_mult = CROSS_MODEL_MULTIPLIER if len(set(families)) >= 2 else 1.0
-        except (TypeError, ValueError):
-            cross_mult = 1.0
+        conf, diverse = support_counts(fact)
+        cross_mult = CROSS_MODEL_MULTIPLIER if diverse else 1.0
 
         # Same content-seeded floor as cmd_decay — rescore and decay must agree,
         # or a manual rescore clobbers seeded scores until the next nightly.
         seed = _seeded_score(fact["fact_text"] or "")
         base = max(prov_weight * source_mult * cross_mult, seed) * out
 
-        # Recency decay
-        try:
-            last_seen = datetime.fromisoformat(fact["last_seen"])
-            if last_seen.tzinfo is None:
-                last_seen = last_seen.replace(tzinfo=timezone.utc)
-            age_days = (now - last_seen).total_seconds() / 86400
-        except (TypeError, ValueError):
-            age_days = 30.0
-
-        recency = volatility_recency(effective_prov, fact["fact_type"], age_days, rate)
+        evidence_age = evidence_age_days(fact, now)
+        recency = volatility_recency(effective_prov, fact["fact_type"], evidence_age, rate,
+                                     inferred=fact["is_inference"])
 
         # Confirmation boost
-        conf = max(1, fact["confirmation_count"])
         conf_boost = min(math.log2(conf + 1), 3.0) / 3.0
 
         new_score = round(max(floor, min(1.0,

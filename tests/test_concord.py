@@ -2,7 +2,21 @@
 not weaken. Added 2026-07-17 with the overlap-warning feature (the P0 shipped with no
 direct concord unit tests). Born from a real session collision: subsystem:linstor-drbd
 vs subsystem:ansible-linstor-registration never collided on the exact-match UNIQUE index."""
+import argparse
+import json
+import time
+
+import pytest
+
 import gaius.concord as cc
+
+
+@pytest.fixture(autouse=True)
+def _isolated_harness(monkeypatch):
+    # Claimed registries and harness environment in this suite are simulated.
+    # A real Codex ancestor overrides those fixtures via /proc on the host.
+    # test_concord_msg covers actual harness resolution and pid-map precedence.
+    monkeypatch.setattr(cc, "_nearest_harness", lambda chain=None: ("", []))
 
 
 # ── _significant_tokens ──────────────────────────────────────────────────────────────
@@ -142,6 +156,1077 @@ def test_pool_take_single_winner_and_dead_reap(tmp_path):
     conn.commit()
     assert cc._reap_pool(conn) == 1  # dead taker → task returns to the pool
     assert conn.execute("SELECT status FROM pool_tasks WHERE id=1").fetchone()[0] == "open"
+
+
+# ── pool leases: a take is bound to the session and expires unless renewed (2026-10-25,
+#    the local half of agent-orchestrator #255 §4.4). Before this a pid-0 take never reaped. ─
+
+_PAST = "2026-01-01T00:00:00.000000Z"
+
+
+def _pool(tmp_path, *titles):
+    db = str(tmp_path / "c.db")
+    conn = cc.init_concord(db)
+    for t in titles:
+        conn.execute("INSERT INTO pool_tasks (title, status, created_at) VALUES (?,'open',?)",
+                     (t, cc._utcnow()))
+    conn.commit()
+    return db, conn
+
+
+def _status(conn, tid):
+    return conn.execute("SELECT status FROM pool_tasks WHERE id=?", (tid,)).fetchone()[0]
+
+
+def _findings_by(conn, author):
+    return [r[0] for r in conn.execute(
+        "SELECT summary FROM findings WHERE session_id=?", (author,))]
+
+
+def test_take_binds_session_and_live_lease_survives_reap(tmp_path):
+    _, conn = _pool(tmp_path, "soak readout")
+    assert cc._task_take(conn, 1, "A", 0, "a") is True
+    assert cc._task_take(conn, 1, "B", 0, "b") is False
+    mine = cc._task_mine(conn, "A")
+    assert [t["id"] for t in mine] == [1] and mine[0]["lease_until"] > cc._utcnow()
+    assert cc._task_mine(conn, "B") == []
+    assert cc._reap_pool(conn) == 0  # pid 0 is "unknown", the lease is live: keep it
+
+
+def test_lapsed_lease_is_reclaimed_and_published(tmp_path):
+    _, conn = _pool(tmp_path, "soak readout")
+    cc._task_take(conn, 1, "A", 0, "a")
+    conn.execute("UPDATE pool_tasks SET lease_until=? WHERE id=1", (_PAST,))
+    conn.commit()
+    assert cc._reap_pool(conn) == 1
+    assert _status(conn, 1) == "open"
+    assert cc._task_mine(conn, "A") == []
+    [summary] = _findings_by(conn, cc.TASK_REAPER_SID)
+    assert "#1 soak readout" in summary and "lease lapsed" in summary
+
+
+def test_renew_extends_only_the_callers_leases(tmp_path):
+    _, conn = _pool(tmp_path, "mine", "theirs")
+    cc._task_take(conn, 1, "A", 0, "a")
+    cc._task_take(conn, 2, "B", 0, "b")
+    conn.execute("UPDATE pool_tasks SET lease_until=?", (_PAST,))
+    conn.commit()
+    assert cc._task_renew(conn, "A") == 1
+    assert cc._task_renew(conn, "") == 0
+    assert cc._reap_pool(conn) == 1
+    assert (_status(conn, 1), _status(conn, 2)) == ("taken", "open")
+
+
+def test_release_is_holder_only_and_records_the_reason(tmp_path):
+    _, conn = _pool(tmp_path, "t1")
+    cc._task_take(conn, 1, "A", 0, "a")
+    assert cc._task_release(conn, 1, "not mine", "B") is False
+    assert cc._task_release(conn, 1, "handing to helper", "A") is True
+    row = conn.execute("SELECT status, detail, taken_sid FROM pool_tasks WHERE id=1").fetchone()
+    assert row[0] == "open" and "[released: handing to helper]" in row[1] and row[2] == ""
+
+
+def test_end_session_releases_only_mine_with_one_finding(tmp_path):
+    _, conn = _pool(tmp_path, "t1", "t2", "t3")
+    cc._task_take(conn, 1, "A", 0, "a")
+    cc._task_take(conn, 2, "A", 0, "a")
+    cc._task_take(conn, 3, "B", 0, "b")
+    released = cc._task_end_session(conn, "A", "session ended without closing it")
+    assert [t["id"] for t in released] == [1, 2]
+    assert [_status(conn, i) for i in (1, 2, 3)] == ["open", "open", "taken"]
+    [summary] = _findings_by(conn, "A")
+    assert "2 unclosed task(s)" in summary and "#1 t1" in summary and "#2 t2" in summary
+    assert cc._task_end_session(conn, "A", "again") == []  # nothing held: no second finding
+    assert len(_findings_by(conn, "A")) == 1
+
+
+def test_session_start_names_held_tasks_and_prompt_renews(tmp_path, capsys):
+    from datetime import datetime, timedelta, timezone
+    db, conn = _pool(tmp_path, "soak readout")
+    cc._task_take(conn, 1, "A", 0, "a")
+    conn.close()
+    out = _brief(db, "session-start", "A", capsys)  # e.g. after a compaction, same sid
+    assert "YOU HOLD 1 pool task(s): #1 soak readout" in out
+    assert "YOU HOLD" not in _brief(db, "session-start", "B", capsys)
+    soon = datetime.now(timezone.utc) + timedelta(seconds=60)
+    conn = cc.init_concord(db)
+    conn.execute("UPDATE pool_tasks SET lease_until=? WHERE id=1",
+                 (soon.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),))
+    conn.commit()
+    conn.close()
+    _brief(db, "prompt", "A", capsys)  # the heartbeat
+    conn = cc.init_concord(db)
+    hour = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    assert cc._task_mine(conn, "A")[0]["lease_until"] > hour
+
+
+def test_lease_migration_is_idempotent_and_backfills_legacy_takes(tmp_path):
+    import sqlite3
+    db = str(tmp_path / "old.db")
+    old = sqlite3.connect(db)  # the pre-2026-10-25 table: no taken_sid, no lease_until
+    old.execute("CREATE TABLE pool_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT "
+                "NOT NULL, detail TEXT DEFAULT '', resource TEXT DEFAULT '', status TEXT NOT "
+                "NULL DEFAULT 'open', created_by TEXT DEFAULT '', taken_by TEXT DEFAULT '', "
+                "taken_pid INTEGER DEFAULT 0, created_at TEXT NOT NULL, taken_at TEXT DEFAULT "
+                "'', done_at TEXT DEFAULT '')")
+    old.execute("INSERT INTO pool_tasks (title, status, taken_pid, created_at) "
+                "VALUES ('legacy take', 'taken', 0, ?)", (cc._utcnow(),))
+    old.commit()
+    old.close()
+    conn = cc.init_concord(db)
+    conn.close()
+    conn = cc.init_concord(db)  # second init: no duplicate-column error
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pool_tasks)")]
+    assert cols.count("taken_sid") == 1 and cols.count("lease_until") == 1
+    lease = conn.execute("SELECT lease_until FROM pool_tasks WHERE id=1").fetchone()[0]
+    assert lease > cc._utcnow()  # the pid-0 legacy take now has a clock
+    assert cols.count("remote_key") == 1 and cols.count("external_key") == 1
+    assert conn.execute("SELECT COUNT(*) FROM pool_pending").fetchone()[0] == 0
+
+
+def test_a_call_left_in_the_old_single_slot_moves_to_the_queue(tmp_path):
+    db = str(tmp_path / "c.db")
+    conn = cc.init_concord(db)
+    conn.execute("ALTER TABLE pool_tasks ADD COLUMN remote_pending TEXT DEFAULT ''")
+    conn.execute("INSERT INTO pool_tasks (title, status, created_at, remote_pending) VALUES "
+                 "('t', 'done', ?, ?)", (cc._utcnow(), json.dumps(
+                     {"op": "complete", "sid": "A", "text": "ev"})))
+    conn.commit()
+    conn.close()
+    conn = cc.init_concord(db)
+    assert _pending(conn, 1) == [{"op": "complete", "sid": "A", "text": "ev"}]
+    assert conn.execute("SELECT remote_pending FROM pool_tasks").fetchone()[0] == ""
+    conn.close()
+    assert _pending(cc.init_concord(db), 1) == [{"op": "complete", "sid": "A", "text": "ev"}]
+
+
+# ── the board mirror (2026-10-26): every pool transition of a task with a done check
+#    repeats on the verified-tasks routes (agent-orchestrator #255/#259); the local outcome
+#    never depends on them. ───────────────────────────────────────────────────────────
+
+KEY = f"{cc.TASKS_REPO}#-7"
+HUMAN = {"kind": "human", "approver": "J"}
+_REAL_SPAWN = cc._spawn_board_sync
+
+
+@pytest.fixture(autouse=True)
+def _no_detached_sync(monkeypatch):
+    """No test ever starts a real board-sync process. Returns the syncs it would start."""
+    started = []
+    monkeypatch.setattr(cc, "_spawn_board_sync", lambda sid, seat: started.append((sid, seat)))
+    return started
+
+
+class _Board:
+    """Scripted stand-in for _tasks_post: records each call, answers by path. `renewed` is
+    the keys a keyless renew returns; `codes[path]` overrides the status for a path."""
+
+    def __init__(self, renewed=(), **codes):
+        self.calls, self.codes, self.renewed, self.errs = [], codes, list(renewed), {}
+
+    def __call__(self, path, body, timeout=None):
+        self.calls.append((path, body))
+        code = self.codes.get(path, 200)
+        if code >= 400 and path in self.errs:
+            return code, {"error_code": self.errs[path]}
+        if path == "/tasks/upsert" and code in (200, 201):
+            return 201, {"created": True, "task": {"repo": body["repo"], "issue_number": -7,
+                                                   "title": body["title"], "status": "open"}}
+        if path == "/tasks/lease" and "key" not in body:
+            tasks = [{"repo": k.split("#")[0], "issue_number": int(k.split("#")[1])}
+                     for k in self.renewed]
+            return code, {"tasks": tasks, "count": len(tasks)}
+        return code, {}
+
+    def paths(self):
+        return [p for p, _ in self.calls]
+
+
+def _published(tmp_path, monkeypatch, accept=HUMAN, **codes):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    db, conn = _pool(tmp_path, "soak readout")
+    board = _Board(**codes)
+    monkeypatch.setattr(cc, "_tasks_post", board)
+    monkeypatch.setattr(cc, "_seat", lambda: "operator")
+    monkeypatch.setattr(cc, "BOARD_SYNC_EVERY_SEC", 0)  # every heartbeat syncs
+    monkeypatch.setattr(cc, "RELEASE_GRACE_SEC", 0)
+    # the detached sync, run in-process on the heartbeat's own connection
+    monkeypatch.setattr(cc, "_spawn_board_sync",
+                        lambda sid, seat: cc._board_sync(conn, sid, seat=seat))
+    key, why = cc._task_publish(conn, 1, accept)
+    board.calls.clear()
+    return conn, board, key
+
+
+def _pending(conn, tid):
+    return [{"op": r[0], "sid": r[1], "text": r[2]} for r in conn.execute(
+        "SELECT op, sid, text FROM pool_pending WHERE tid=? ORDER BY id", (tid,))]
+
+
+RENEW_A = ("/tasks/lease", {"session_id": "A", "ttl_seconds": cc.DEFAULT_TTL_SEC})
+
+
+def _holder_board(leases, calls):
+    """A stand-in board that keeps leases holder-only, as the server does."""
+    def board(path, body, timeout=None):
+        sid, key = body["session_id"], body.get("key")
+        calls.append((path, sid))
+        if path == "/tasks/lease" and key is None:
+            return 200, {"tasks": [{"repo": k.split("#")[0], "issue_number": int(k.split("#")[1])}
+                                   for k, h in leases.items() if h == sid]}
+        if leases.get(key) not in (None, sid):
+            return (409, {"error_code": "lease_held"}) if path == "/tasks/lease" else (403, {})
+        if path == "/tasks/lease":
+            leases[key] = sid
+        else:
+            leases.pop(key, None)
+        return 200, {}
+    return board
+
+
+def _lease(sid, seat="operator", key=KEY):
+    body = {"key": key, "session_id": sid, "ttl_seconds": cc.DEFAULT_TTL_SEC}
+    if seat:
+        body["seat"] = seat
+    return ("/tasks/lease", body)
+
+
+def test_tasks_post_never_raises_and_never_follows_a_redirect(monkeypatch):
+    import http.server
+    import threading
+
+    hits = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits.append((self.path, self.headers.get("X-API-Key")))
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/stall":  # a 500 whose body never arrives
+                self.send_response(500)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(2)
+                return
+            code, ctype, body, extra = {
+                "/plain": (401, "text/plain", b"bus credential required\n", {}),
+                "/json": (409, "application/json", b'{"error_code":"lease_held"}', {}),
+                "/ok": (201, "application/json", b'{"created":true}', {}),
+                "/list": (200, "application/json", b"[1, 2]", {}),
+                "/moved": (302, "text/plain", b"", {"Location": "/elsewhere"}),
+            }[self.path]
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            for k, v in extra.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    hdrs = {"Content-Type": "application/json", "X-API-Key": "k"}
+    monkeypatch.setattr(cc, "_bus_cfg", lambda: (base, hdrs))
+    try:
+        assert cc._tasks_post("/plain", {}) == (401, {})
+        assert cc._tasks_post("/json", {}) == (409, {"error_code": "lease_held"})
+        assert cc._tasks_post("/ok", {}) == (201, {"created": True})
+        assert cc._tasks_post("/list", {}) == (200, {})  # JSON, but not an object
+        assert cc._tasks_post("/stall", {}, timeout=0.5) == (500, {})
+        assert cc._tasks_post("/moved", {}) == (302, {})
+        assert [p for p, _ in hits].count("/elsewhere") == 0  # the key never followed it
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert cc._tasks_post("/ok", {}, timeout=1) == (0, {})  # the server is gone: unreachable
+    monkeypatch.setattr(cc, "_bus_cfg", lambda: (base, {"Content-Type": "application/json"}))
+    n = len(hits)
+    assert cc._tasks_post("/ok", {}) == (0, {}) and len(hits) == n  # no credential: no call
+    monkeypatch.setattr(cc, "_bus_cfg", lambda: ("", {}))
+    assert cc._tasks_post("/ok", {}) == (0, {})  # unconfigured
+
+
+def test_only_a_task_with_a_done_check_reaches_the_board(tmp_path, monkeypatch, capsys):
+    board = _Board()
+    monkeypatch.setattr(cc, "_tasks_post", board)
+    monkeypatch.setattr(cc, "_seat", lambda: "operator")
+    monkeypatch.setattr(cc, "_bus_enabled", lambda ns: True)  # as for the real DB
+    monkeypatch.setenv("GAIUS_CONCORD_DB", str(tmp_path / "c.db"))
+    monkeypatch.delenv("GROK_AGENT", raising=False)
+    monkeypatch.delenv("GROK_SESSION_ID", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "A")
+    cc.cmd_concord(["task", "add", "no check"])
+    assert "local only" in capsys.readouterr().out
+    for argv in (["task", "take", "1"], ["task", "renew"]):
+        try:
+            cc.cmd_concord(argv)
+        except SystemExit as e:
+            assert e.code in (0, None)
+    assert board.calls == []  # held, but never published: the heartbeat makes no call
+    cc.cmd_concord(["task", "add", "checked", "--accept-pr", "example/widget#3"])
+    assert board.paths() == ["/tasks/upsert"]
+    assert board.calls[0][1]["acceptance"] == {"kind": "pr_merged", "repo": "example/widget",
+                                               "pr": 3}
+    with pytest.raises(SystemExit):  # accept on the local task publishes that same row
+        cc.cmd_concord(["task", "accept", "1", "--accept-human", "J"])
+    assert board.calls[1][1]["external_key"].split(":")[2] == "1"
+
+
+def test_external_key_is_the_rows_own_and_accept_revises_the_same_row(tmp_path, monkeypatch):
+    import sqlite3
+    conn, board, key = _published(tmp_path / "a", monkeypatch)
+    assert key == KEY and cc._remote_key(conn, 1) == KEY
+    first = cc._external_key(conn, 1)
+    assert first.startswith("concord:") and first.split(":")[2] == "1"
+    assert cc._external_key(conn, 1) == first  # minted once
+    # a copy of this DB (or a restored backup) reuses pool ids for new tasks: never keys
+    conn.execute("INSERT INTO pool_tasks (title, status, created_at) VALUES ('two', 'open', ?)",
+                 (cc._utcnow(),))
+    conn.commit()
+    with sqlite3.connect(str(tmp_path / "copy.db")) as dst:
+        conn.backup(dst)
+    copy = cc.init_concord(str(tmp_path / "copy.db"))
+    assert cc._external_key(copy, 1) == first  # the same task in both copies
+    assert cc._external_key(copy, 2) != cc._external_key(conn, 2)
+    # publishing again (task accept) upserts the same external key: one board row
+    board.calls.clear()
+    assert cc._task_publish(conn, 1, {"kind": "http", "url": "https://x/ok"})[0] == KEY
+    assert board.calls[0][1]["external_key"] == first
+
+
+def test_the_key_is_stored_before_the_upsert_so_a_lost_answer_retries_the_same_row(
+        tmp_path, monkeypatch):
+    _, conn = _pool(tmp_path, "soak readout")
+    sent = []
+
+    def upsert(code, created):
+        def post(path, body, timeout=None):
+            sent.append(body["external_key"])
+            return code, {"created": created, "task": {"repo": cc.TASKS_REPO,
+                                                       "issue_number": -9}}
+        return post
+    monkeypatch.setattr(cc, "_tasks_post", upsert(0, True))  # created, answer lost
+    assert cc._task_publish(conn, 1, HUMAN)[0] == ""
+    monkeypatch.setattr(cc, "_tasks_post", upsert(200, False))
+    assert cc._task_publish(conn, 1, HUMAN)[0] == f"{cc.TASKS_REPO}#-9"
+    assert sent[0] == sent[1] == cc._external_key(conn, 1)
+    # a row published by a build that never stored its key is not upserted again: that
+    # would mint a second board row for it
+    conn.execute("UPDATE pool_tasks SET external_key='' WHERE id=1")
+    conn.commit()
+    key, why = cc._task_publish(conn, 1, HUMAN)
+    assert key == "" and "did not keep" in why and len(sent) == 2
+
+
+def test_take_and_release_mirror_by_key_with_the_seat(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    assert cc._task_take(conn, 1, "A", 0, "a", remote=True) is True
+    assert cc._task_release(conn, 1, "handing to helper", "A", remote=True) is True
+    assert board.calls == [_lease("A"), ("/tasks/lease/release", {
+        "key": KEY, "session_id": "A", "reason": "handing to helper"})]
+    assert _pending(conn, 1) == []
+    # a shell session has no heartbeat to renew a board lease: its take stays local
+    board.calls.clear()
+    assert cc._task_take(conn, 1, "shell-42", 42, "sh", remote=True) is True
+    cc._task_renew(conn, "shell-42", remote=True)  # nor does its renew lease it
+    assert board.calls == []
+    cc._queue_pending(conn, 1, "release", "old", "x")
+    conn.commit()
+    cc._task_renew(conn, "shell-42", remote=True)  # it still sends what is queued
+    assert board.paths() == ["/tasks/lease/release"]
+
+
+def test_heartbeat_renews_in_one_keyless_call_and_releases_only_what_it_lost(tmp_path,
+                                                                            monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, 1, "A", 0, "a", remote=True)
+    board.calls.clear()
+    board.renewed = [KEY]
+    assert cc._task_renew(conn, "A", remote=True) == 1
+    assert board.calls == [("/tasks/lease", {"session_id": "A",
+                                             "ttl_seconds": cc.DEFAULT_TTL_SEC})]
+    board.calls.clear()
+    board.renewed = []  # the server expired it: retake by key
+    cc._task_renew(conn, "A", remote=True)
+    assert board.calls[1:] == [_lease("A")]
+    # a session that holds nothing makes no call
+    board.calls.clear()
+    assert cc._task_renew(conn, "B", remote=True) == 0
+    assert board.calls == []
+
+
+def test_the_heartbeat_never_waits_on_the_board_and_starts_one_sync_a_minute(
+        tmp_path, monkeypatch):
+    import sqlite3
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    started = []
+    monkeypatch.setattr(cc, "_spawn_board_sync", lambda sid, seat: started.append((sid, seat)))
+    monkeypatch.setattr(cc, "BOARD_SYNC_EVERY_SEC", 60)
+    assert cc._task_renew(conn, "A", remote=True) == 0 and started == []  # no work: none
+    for t in ("two", "three"):
+        conn.execute("INSERT INTO pool_tasks (title, status, created_at, remote_key) "
+                     "VALUES (?,'open',?,?)", (t, cc._utcnow(), f"{cc.TASKS_REPO}#{t}"))
+    conn.commit()
+    for tid in (1, 2, 3):
+        cc._task_take(conn, tid, "A", 0, "a")
+
+    def hung(path, body, timeout=None):
+        time.sleep(5)
+        return 0, {}
+    monkeypatch.setattr(cc, "_tasks_post", hung)
+    t0 = time.monotonic()
+    for _ in range(3):
+        assert cc._task_renew(conn, "A", remote=True) == 3
+    assert time.monotonic() - t0 < 0.5
+    assert started == [("A", "operator")]  # once a minute, with the seat it found
+    cc._queue_pending(conn, 2, "release", "Z", "x")  # queued since: the next one starts now
+    conn.commit()
+    cc._task_renew(conn, "A", remote=True)
+    cc._task_renew(conn, "A", remote=True)
+    assert len(started) == 2
+    # another hook wins the mark between this one's read and its write: it starts nothing
+    cc._queue_pending(conn, 2, "release", "Z", "y")
+    conn.commit()
+    real = cc._held_keys
+
+    def racing(c, sid):
+        with sqlite3.connect(str(tmp_path / "c.db")) as other:
+            other.execute("UPDATE board_syncs SET at=? WHERE sid='A'", (cc._utcnow(),))
+        return real(c, sid)
+    monkeypatch.setattr(cc, "_held_keys", racing)
+    monkeypatch.setattr(cc, "_tasks_post", board)
+    conn.execute("DELETE FROM pool_pending")  # held keys alone make it read them
+    conn.execute("UPDATE board_syncs SET at='2000-01-01T00:00:00.000000Z'")
+    conn.commit()
+    assert cc._board_sync_start(conn, "A") is False and len(started) == 2
+
+
+def test_the_sync_starts_detached_with_its_seat_and_outside_the_project_tree(
+        tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    monkeypatch.setattr(cc, "CONCORD_DB", tmp_path / "concord.db")
+    # the child's own entry point parses the command it is given
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(cc.__file__)))
+    out = subprocess.run([sys.executable, "-c", cc._CLI_CODE, "task", "board-sync", "--help"],
+                         env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and "--seat" in out.stdout
+    seen = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: seen.append((argv, kw)))
+    _REAL_SPAWN("A", "helper")
+    argv, kw = seen[0]
+    assert argv[:3] == [sys.executable, "-c", cc._CLI_CODE] and argv[3:] == [
+        "task", "board-sync", "--session", "A", "--seat", "helper"]
+    assert kw["start_new_session"] is True and kw["cwd"] == str(tmp_path)
+    assert {kw[k] for k in ("stdin", "stdout")} == {subprocess.DEVNULL}
+    assert kw["stderr"].name == str(tmp_path / "logs" / "concord-board-sync.log")
+
+
+def test_a_log_that_will_not_open_still_starts_the_sync(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(cc, "CONCORD_DB", tmp_path / "concord.db")
+    (tmp_path / "logs").write_text("")  # a file where the log directory goes
+    seen = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: seen.append(kw))
+    _REAL_SPAWN("A", "helper")
+    assert len(seen) == 1 and seen[0]["stderr"] is subprocess.DEVNULL
+
+
+def test_board_sync_runs_under_the_alarm_one_at_a_time_with_the_seat_it_was_given(
+        tmp_path, monkeypatch):
+    import fcntl
+    import signal
+    import threading
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, 1, "A", 0, "a")
+    conn.close()
+    alarms, armed = [], []
+    monkeypatch.setattr(signal, "alarm", alarms.append)
+    monkeypatch.setattr(signal, "signal", lambda *a: armed.append(a))
+    monkeypatch.setattr(signal, "pthread_sigmask", lambda *a: armed.append(a))
+    monkeypatch.setattr(cc, "_bus_enabled", lambda ns: True)  # as for the real DB
+    monkeypatch.setenv("GAIUS_CONCORD_DB", str(tmp_path / "c.db"))
+    monkeypatch.setattr(cc, "_seat", lambda: "")  # a reparented child finds no harness
+    run = threading.Thread(target=cc.cmd_concord, args=(
+        ["task", "board-sync", "--session", "A", "--seat", "helper"],))
+    with open(str(tmp_path / "c.db") + ".board-lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # another sync is running
+        run.start()
+        run.join(0.5)
+        assert run.is_alive() and board.calls == []
+    run.join(5)
+    assert not run.is_alive()
+    assert alarms == [cc.BOARD_SYNC_BUDGET_SEC] * 2  # waiting, then working
+    # an ignored or blocked SIGALRM inherited from the parent would void that bound
+    assert armed == [(signal.SIGALRM, signal.SIG_DFL), (signal.SIG_UNBLOCK, [signal.SIGALRM])]
+    assert board.calls == [RENEW_A, _lease("A", seat="helper")]
+
+
+def test_a_sync_killed_mid_run_keeps_every_answer_it_already_had(tmp_path, monkeypatch):
+    import sqlite3
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    two = _second(conn, "done")
+    cc._queue_pending(conn, 1, "release", "Z", "a")
+    cc._queue_pending(conn, two, "release", "Z", "b")
+    conn.commit()
+
+    def killed(path, body, timeout=None):  # the budget's alarm, as far as this run can tell
+        if body.get("key") == KEY2:
+            raise SystemExit
+        return board(path, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", killed)
+    with pytest.raises(SystemExit):
+        cc._board_sync(conn, "C")
+    with sqlite3.connect(str(tmp_path / "c.db")) as other:
+        assert other.execute("SELECT tid FROM pool_pending").fetchall() == [(two,)]
+
+
+def test_unanswered_done_is_queued_and_any_heartbeat_completes_it(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch, **{"/tasks/lease/complete": 0})
+    cc._task_take(conn, 1, "A", 0, "a", remote=True)
+    assert cc._task_close(conn, 1, "done", "A", "gate on 17 nodes", remote=True) is True
+    assert _status(conn, 1) == "done"
+    assert _pending(conn, 1) == [{"op": "complete", "sid": "A", "text": "gate on 17 nodes"}]
+    # still unreachable: the heartbeat of a session that holds nothing retries, keeps it
+    board.calls.clear()
+    cc._task_renew(conn, "B", remote=True)
+    assert board.paths() == ["/tasks/lease", "/tasks/lease/complete"]
+    assert _pending(conn, 1) != []
+    # the board answers: completed as the session that closed it, then forgotten
+    board.codes.clear()
+    board.calls.clear()
+    cc._task_renew(conn, "B", remote=True)
+    assert board.calls == [_lease("A"), ("/tasks/lease/complete", {
+        "key": KEY, "session_id": "A", "evidence": "gate on 17 nodes"})]
+    assert _pending(conn, 1) == []
+    board.calls.clear()
+    cc._task_renew(conn, "B", remote=True)
+    assert board.calls == []
+
+
+def test_refused_done_only_releases(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch, **{"/tasks/lease/complete": 404})
+    assert cc._task_close(conn, 1, "done", "A", remote=True) is True
+    assert board.paths() == ["/tasks/lease", "/tasks/lease/complete", "/tasks/lease/release"]
+    assert "refused completion (HTTP 404)" in board.calls[2][1]["reason"]
+    assert _pending(conn, 1) == []  # a refusal is final: nothing to retry
+
+
+DROP = ("/tasks/lease/cancel", {"key": KEY, "session_id": "A",
+                                "reason": "dropped from the concord pool"})
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_drop_leases_then_cancels_and_never_calls_the_ungated_route(
+        tmp_path, monkeypatch, taken):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    if taken:
+        cc._task_take(conn, 1, "A", 0, "a", remote=True)
+        board.calls.clear()
+    # holder-only: an untaken task has no holder, so drop takes the lease before cancelling
+    assert cc._task_close(conn, 1, "dropped", "A", remote=True) is True
+    assert board.calls == [_lease("A"), DROP]
+    assert _status(conn, 1) == "dropped" and _pending(conn, 1) == []
+
+
+@pytest.mark.parametrize("codes, paths", [
+    ({"/tasks/lease/cancel": 404}, ["/tasks/lease", "/tasks/lease/cancel", "/tasks/lease/release"]),
+    ({"/tasks/lease/cancel": 409}, ["/tasks/lease", "/tasks/lease/cancel"]),
+    ({"/tasks/lease/cancel": 403}, ["/tasks/lease", "/tasks/lease/cancel"]),
+    ({"/tasks/lease": 409}, ["/tasks/lease"]),
+])
+def test_drop_falls_back_to_release_until_the_route_ships_and_a_refusal_is_final(
+        tmp_path, monkeypatch, codes, paths):
+    conn, board, _ = _published(tmp_path, monkeypatch, **codes)
+    assert cc._task_close(conn, 1, "dropped", "A", remote=True) is True
+    assert board.paths() == paths
+    assert _pending(conn, 1) == []
+
+
+def test_unanswered_drop_is_queued_and_the_heartbeat_cancels_it(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch, **{"/tasks/lease/cancel": 503})
+    assert cc._task_close(conn, 1, "dropped", "A", remote=True) is True
+    assert _pending(conn, 1) == [{"op": "cancel", "sid": "A",
+                                  "text": "dropped from the concord pool"}]
+    board.codes.clear()
+    board.calls.clear()
+    cc._task_renew(conn, "B", remote=True)
+    assert board.calls == [_lease("A"), DROP]
+    assert _pending(conn, 1) == []
+    # queued while the route was missing: the retry releases instead, and that is final too
+    conn, board, _ = _published(tmp_path / "c", monkeypatch, **{"/tasks/lease": 0})
+    cc._task_close(conn, 1, "dropped", "A", remote=True)
+    board.codes = {"/tasks/lease/cancel": 404}
+    board.calls.clear()
+    cc._task_renew(conn, "B", remote=True)
+    assert board.paths() == ["/tasks/lease", "/tasks/lease/cancel", "/tasks/lease/release"]
+    assert _pending(conn, 1) == []
+
+
+KEY2 = f"{cc.TASKS_REPO}#-8"
+
+
+def _second(conn, status="open", key=KEY2):
+    conn.execute("INSERT INTO pool_tasks (title, status, created_at, remote_key, external_key) "
+                 "VALUES ('two', ?, ?, ?, 'concord:h:2:x')", (status, cc._utcnow(), key))
+    conn.commit()
+    return 2
+
+
+def test_two_unanswered_calls_for_one_task_both_survive_and_go_oldest_first(
+        tmp_path, monkeypatch):
+    # the reaper queues the dead taker's release with the bus down, the next taker finishes
+    # the task, and its completion must not overwrite that release
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, 1, "dead", 0, "d", remote=True)
+    conn.execute("UPDATE pool_tasks SET lease_until='2000-01-01T00:00:00Z' WHERE id=1")
+    conn.commit()
+    board.codes = {"/tasks/lease": 0, "/tasks/lease/release": 0}
+    assert cc._reap_pool(conn) == 1
+    assert cc._task_take(conn, 1, "B", 0, "b", remote=True) is True
+    assert cc._task_close(conn, 1, "done", "B", "shipped", remote=True) is True
+    assert [(p["op"], p["sid"]) for p in _pending(conn, 1)] == [("release", "dead"),
+                                                                ("complete", "B")]
+    board.codes.clear()
+    board.calls.clear()
+    cc._task_renew(conn, "C", remote=True)
+    assert [(p, b["session_id"]) for p, b in board.calls] == [
+        ("/tasks/lease/release", "dead"), ("/tasks/lease", "B"), ("/tasks/lease/complete", "B")]
+    assert board.calls[1] == _lease("B")  # the closer's seat, kept with the queued call
+    assert _pending(conn, 1) == []
+
+
+def test_a_close_sends_the_tasks_queued_calls_before_its_own(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._queue_pending(conn, 1, "release", "dead", "reclaimed")
+    conn.commit()
+    assert cc._task_close(conn, 1, "dropped", "A", remote=True) is True
+    assert [(p, b["session_id"]) for p, b in board.calls] == [
+        ("/tasks/lease/release", "dead"), ("/tasks/lease", "A"), ("/tasks/lease/cancel", "A")]
+    assert _pending(conn, 1) == []
+
+
+def test_a_lease_held_elsewhere_keeps_the_call_queued_without_stopping_the_run(
+        tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch, **{"/tasks/lease": 409})
+    board.errs = {"/tasks/lease": "lease_held"}
+    assert cc._task_close(conn, 1, "done", "A", "ev", remote=True) is True
+    assert board.paths() == ["/tasks/lease"]  # A never held it: nothing to release
+    assert _pending(conn, 1) == [{"op": "complete", "sid": "A", "text": "ev"}]
+    two = _second(conn, "done")
+    cc._queue_pending(conn, two, "release", "A", "x")
+    three = _keyed(conn, "done", f"{cc.TASKS_REPO}#-6")
+    cc._queue_pending(conn, three, "complete", "A", "y")
+    conn.commit()
+    board.calls.clear()
+    cc._task_renew(conn, "C", remote=True)  # releases first, then both completes
+    assert board.paths() == ["/tasks/lease/release", "/tasks/lease", "/tasks/lease"]
+    assert _pending(conn, 1) != [] and _pending(conn, two) == [] and _pending(conn, three) != []
+    board.errs = {"/tasks/lease": "not_leasable"}  # terminal on the board: final
+    cc._task_renew(conn, "C", remote=True)
+    assert _pending(conn, 1) == [] and _pending(conn, three) == []
+
+
+def test_a_task_dropped_here_while_another_session_leases_it_ends_cancelled(
+        tmp_path, monkeypatch):
+    conn, _, _ = _published(tmp_path, monkeypatch)
+    _second(conn)
+    cc._task_take(conn, 1, "B", 0, "b")
+    cc._task_take(conn, 2, "B", 0, "b")
+    leases, calls = {KEY: "B", KEY2: "B", "example/other#5": "B"}, []
+    monkeypatch.setattr(cc, "_tasks_post", _holder_board(leases, calls))
+    assert cc._task_close(conn, 1, "dropped", "A", remote=True) is True
+    assert _pending(conn, 1)[0]["op"] == "cancel"
+    # B's renew still returns the lease; B lets go of it (the task is closed here), and the
+    # cancel queued behind that lands in the same run
+    cc._task_renew(conn, "B", remote=True)
+    assert calls[-4:] == [("/tasks/lease", "B"), ("/tasks/lease/release", "B"),
+                          ("/tasks/lease", "A"), ("/tasks/lease/cancel", "A")]
+    assert leases == {KEY2: "B", "example/other#5": "B"}  # never a lease outside the pool
+    assert _pending(conn, 1) == []
+
+
+def _keyed(conn, status, key):
+    conn.execute("INSERT INTO pool_tasks (title, status, created_at, remote_key, external_key) "
+                 "VALUES ('t', ?, ?, ?, 'concord:h:n:x')", (status, cc._utcnow(), key))
+    conn.commit()
+    return conn.execute("SELECT MAX(id) FROM pool_tasks").fetchone()[0]
+
+
+def test_every_sync_renews_first_and_a_failing_queued_call_blocks_nothing(
+        tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, 1, "A", 0, "a")
+    two = _second(conn, "done")
+    three = _keyed(conn, "done", f"{cc.TASKS_REPO}#-6")
+    cc._queue_pending(conn, two, "release", "Z", "x")
+    cc._queue_pending(conn, three, "complete", "Z", "ev", "helper")
+    conn.commit()
+
+    def failing(path, body, timeout=None):  # every call about task two fails, every time
+        if body.get("key") == KEY2:
+            board.calls.append((path, body))
+            return 503, {}
+        return board(path, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", failing)
+    board.renewed = [KEY]
+    cc._task_renew(conn, "A", remote=True)
+    assert board.paths() == ["/tasks/lease", "/tasks/lease/release", "/tasks/lease",
+                             "/tasks/lease/complete"]
+    assert "key" not in board.calls[0][1]
+    assert board.calls[2] == _lease("Z", seat="helper", key=f"{cc.TASKS_REPO}#-6")
+    assert _pending(conn, three) == [] and len(_pending(conn, two)) == 1
+    for _ in range(2):  # still failing: the renew is never starved behind it
+        board.calls.clear()
+        cc._task_renew(conn, "A", remote=True)
+        assert board.paths() == ["/tasks/lease", "/tasks/lease/release"]
+        assert "key" not in board.calls[0][1]
+    board.codes = {"/tasks/lease": 429}  # throttled: the run stops at the renew
+    board.calls.clear()
+    cc._task_renew(conn, "A", remote=True)
+    assert board.paths() == ["/tasks/lease"]
+
+
+def test_a_re_lease_that_always_fails_never_holds_up_the_queue(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, 1, "A", 0, "a")  # held here, terminal on the board by another route
+    two = _second(conn, "done")
+    cc._queue_pending(conn, two, "complete", "Z", "ev")
+    conn.commit()
+
+    def post(path, body, timeout=None):
+        if body.get("key") == KEY:
+            board.calls.append((path, body))
+            return 409, {"error_code": "not_leasable"}
+        return board(path, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", post)
+    cc._task_renew(conn, "A", remote=True)
+    assert board.calls == [RENEW_A, _lease("A"), _lease("Z", seat="", key=KEY2), (
+        "/tasks/lease/complete", {"key": KEY2, "session_id": "Z", "evidence": "ev"})]
+    assert _pending(conn, two) == []
+
+
+def test_a_lost_board_lease_is_taken_back_by_the_next_sync(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    monkeypatch.setattr(cc, "BOARD_SYNC_EVERY_SEC", 60)
+    # a take the board never saw: the next heartbeat syncs at once and leases it again
+    board.codes = {"/tasks/lease": 0}
+    cc._task_take(conn, 1, "A", 0, "a", remote=True)
+    board.codes.clear()
+    board.calls.clear()
+    cc._task_renew(conn, "A", remote=True)
+    assert board.calls == [RENEW_A, _lease("A")]
+    # a take whose fresh lease a release still in flight freed: the same, inside the minute
+    two = _second(conn)
+    board.renewed = [KEY]
+    cc._task_take(conn, two, "A", 0, "a", remote=True)
+    board.calls.clear()
+    cc._task_renew(conn, "A", remote=True)
+    assert board.calls == [RENEW_A, _lease("A", key=KEY2)]
+    board.calls.clear()  # nothing lost and nothing queued: the next one waits its minute
+    cc._task_renew(conn, "A", remote=True)
+    assert board.calls == []
+
+
+def test_a_sync_lets_go_of_every_pool_lease_this_session_no_longer_holds(tmp_path,
+                                                                        monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    monkeypatch.setattr(cc, "RELEASE_GRACE_SEC", 60)
+    two = _second(conn)
+    cc._task_take(conn, two, "A", 0, "a")  # held here: kept
+    _keyed(conn, "open", f"{cc.TASKS_REPO}#-6")  # released here, still leased there
+    other = _keyed(conn, "open", f"{cc.TASKS_REPO}#-5")
+    cc._task_take(conn, other, "Z", 0, "z")  # another session's now
+    closed = _keyed(conn, "open", f"{cc.TASKS_REPO}#-4")
+    cc._task_close(conn, closed, "done", "B")  # another session's close: its complete waits
+    board.renewed = [KEY, KEY2, f"{cc.TASKS_REPO}#-6", f"{cc.TASKS_REPO}#-5",
+                     f"{cc.TASKS_REPO}#-4", "example/other#5"]
+    assert cc._task_close(conn, 1, "done", "A") is True  # this session's close, in flight
+    cc._task_renew(conn, "A", remote=True)
+    released = [b["key"] for p, b in board.calls if p == "/tasks/lease/release"]
+    assert released == [f"{cc.TASKS_REPO}#-4", f"{cc.TASKS_REPO}#-5",
+                        f"{cc.TASKS_REPO}#-6"]  # never one outside the pool
+    conn.execute("UPDATE pool_tasks SET done_at='2000-01-01T00:00:00.000000Z' WHERE id=1")
+    conn.commit()
+    board.calls.clear()
+    cc._task_renew(conn, "A", remote=True)
+    assert ("/tasks/lease/release", {"key": KEY, "session_id": "A", "reason":
+            "not held by this session in the concord pool"}) in board.calls
+
+
+def test_a_take_that_commits_while_the_renew_is_out_keeps_its_lease(tmp_path, monkeypatch):
+    import sqlite3
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, _second(conn), "A", 0, "a")  # A holds a task, so its sync renews
+
+    def racing(path, body, timeout=None):
+        if path == "/tasks/lease" and "key" not in body:  # A's take of #1 lands meanwhile
+            with sqlite3.connect(str(tmp_path / "c.db")) as other:
+                cc._task_take(other, 1, "A", 0, "a")
+            board.renewed = [KEY, KEY2]
+        return board(path, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", racing)
+    cc._task_renew(conn, "A", remote=True)
+    assert board.paths() == ["/tasks/lease"]
+
+
+def test_take_close_and_release_call_the_board_under_the_sync_lock(tmp_path, monkeypatch):
+    import fcntl
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    path = str(tmp_path / "c.db") + ".board-lock"
+    locked = []
+
+    def probing(p, body, timeout=None):  # could a sync start now?
+        with open(path, "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked.append(False)
+            except BlockingIOError:
+                locked.append(True)
+        return board(p, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", probing)
+    cc._task_take(conn, 1, "A", 0, "a", remote=True)
+    cc._task_release(conn, 1, "x", "A", remote=True)
+    cc._task_close(conn, 1, "done", "A", "ev", remote=True)
+    assert len(locked) == 4 and all(locked)  # lease, release, lease, complete
+    # a sync stuck holding it never stalls a command past the wait
+    monkeypatch.setattr(cc, "BOARD_LOCK_WAIT_SEC", 0.2)
+    two = _second(conn)
+    with open(path, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        t0 = time.monotonic()
+        assert cc._task_take(conn, two, "A", 0, "a", remote=True) is True
+        assert 0.2 <= time.monotonic() - t0 < 1.0
+
+
+def test_a_queued_release_goes_before_an_older_complete_it_unblocks(tmp_path, monkeypatch):
+    conn, _, _ = _published(tmp_path, monkeypatch)
+    leases, calls = {KEY: "dead"}, []
+    monkeypatch.setattr(cc, "_tasks_post", _holder_board(leases, calls))
+    cc._queue_pending(conn, 1, "complete", "B", "ev")
+    cc._queue_pending(conn, 1, "release", "dead", "reclaimed")
+    conn.commit()
+    cc._task_renew(conn, "C", remote=True)
+    assert calls == [("/tasks/lease/release", "dead"), ("/tasks/lease", "B"),
+                     ("/tasks/lease/complete", "B")]
+    assert _pending(conn, 1) == []
+
+
+def test_a_close_that_loses_its_own_fresh_lease_is_queued_not_dropped(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch, **{"/tasks/lease/complete": 403,
+                                                           "/tasks/lease/cancel": 403,
+                                                           "/tasks/lease/release": 403})
+    board.errs = {p: "not_holder" for p in board.codes}
+    assert cc._task_close(conn, 1, "done", "A", "ev", remote=True) is True
+    assert board.paths() == ["/tasks/lease", "/tasks/lease/complete"]  # no release
+    assert _pending(conn, 1) == [{"op": "complete", "sid": "A", "text": "ev"}]
+    two = _second(conn)
+    cc._task_close(conn, two, "dropped", "A", remote=True)
+    assert [p["op"] for p in _pending(conn, two)] == ["cancel"]
+    # a queued release that is not_holder is final: that lease is simply gone
+    three = _keyed(conn, "open", f"{cc.TASKS_REPO}#-6")
+    cc._queue_pending(conn, three, "release", "A", "x")
+    conn.commit()
+    cc._task_renew(conn, "C", remote=True)
+    assert _pending(conn, three) == [] and len(_pending(conn, 1)) == 1
+
+
+def test_a_take_drops_only_the_releases_queued_before_its_lease(tmp_path, monkeypatch):
+    import sqlite3
+    conn, board, _ = _published(tmp_path, monkeypatch, **{"/tasks/lease/release": 0})
+    cc._queue_pending(conn, 1, "release", "old", "stale")
+    conn.commit()
+
+    def racing(path, body, timeout=None):  # this session releases while the lease is out
+        if path == "/tasks/lease" and body.get("key"):
+            with sqlite3.connect(str(tmp_path / "c.db")) as other:
+                cc._queue_pending(other, 1, "release", "A", "after the lease")
+        return board(path, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", racing)
+    assert cc._task_take(conn, 1, "A", 0, "a", remote=True) is True
+    assert _pending(conn, 1) == [{"op": "release", "sid": "A", "text": "after the lease"}]
+
+
+def test_a_call_queued_during_the_heartbeat_survives_it(tmp_path, monkeypatch):
+    import sqlite3
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._queue_pending(conn, 1, "release", "A", "first")
+    conn.commit()
+
+    def racing(path, body, timeout=None):  # another process queues while this call waits
+        with sqlite3.connect(str(tmp_path / "c.db")) as other:
+            cc._queue_pending(other, 1, "release", "B", "second")
+        return board(path, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", racing)
+    cc._task_renew(conn, "C", remote=True)
+    assert _pending(conn, 1) == [{"op": "release", "sid": "B", "text": "second"}]
+
+
+def test_a_take_that_wins_the_lease_drops_a_stale_queued_release(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch, **{"/tasks/lease/release": 0})
+    cc._task_take(conn, 1, "A", 0, "a", remote=True)
+    cc._task_release(conn, 1, "back in a minute", "A", remote=True)
+    assert [p["op"] for p in _pending(conn, 1)] == ["release"]
+    # the take's flush gets no answer but its lease does: the old release must not free it
+    assert cc._task_take(conn, 1, "A", 0, "a", remote=True) is True
+    assert _pending(conn, 1) == []
+    board.codes.clear()
+    board.calls.clear()
+    board.renewed = [KEY]
+    cc._task_renew(conn, "A", remote=True)
+    assert "/tasks/lease/release" not in board.paths()
+
+
+def test_an_upgraded_db_opens_without_a_write_and_racing_inits_move_a_slot_once(
+        tmp_path, monkeypatch):
+    import sqlite3
+    import threading
+    db = str(tmp_path / "c.db")
+    cc.init_concord(db).close()
+    with sqlite3.connect(db) as c:  # a DB that ran the single-slot build
+        c.execute("ALTER TABLE pool_tasks ADD COLUMN remote_pending TEXT DEFAULT ''")
+    writer = sqlite3.connect(db)
+    writer.execute("BEGIN IMMEDIATE")  # another process mid-write
+    opened = threading.Thread(target=lambda: cc.init_concord(db).close())
+    opened.start()
+    opened.join(1)
+    alive = opened.is_alive()
+    writer.rollback()
+    opened.join(20)
+    assert not alive  # nothing to move: no write lock to wait for
+    with sqlite3.connect(db) as c:
+        c.execute("INSERT INTO pool_tasks (title, status, created_at, remote_pending) VALUES "
+                  "('t', 'done', '', '{\"op\": \"complete\", \"sid\": \"A\"}')")
+    slot = sqlite3.connect(db).execute(
+        "SELECT id, remote_pending FROM pool_tasks WHERE remote_pending != ''").fetchone()
+    cc.init_concord(db).close()
+
+    class Stale(sqlite3.Connection):  # another init read the slot before this one moved it
+        def execute(self, sql, *a):
+            if sql.startswith("SELECT id, remote_pending"):
+                return super().execute("SELECT ?, ?", slot)
+            return super().execute(sql, *a)
+    real = sqlite3.connect
+    monkeypatch.setattr(cc.sqlite3, "connect", lambda p, *a, **k: real(p, *a, factory=Stale, **k))
+    conn = cc.init_concord(db)
+    assert [p["op"] for p in _pending(conn, slot[0])] == ["complete"]
+
+
+def test_a_concurrent_first_init_that_loses_the_race_still_opens(tmp_path, monkeypatch):
+    import sqlite3
+    db = str(tmp_path / "c.db")
+    cc.init_concord(db).close()  # the winner has added every column
+
+    class Stale(sqlite3.Connection):  # the loser read the columns before those ALTERs
+        def execute(self, sql, *a):
+            if sql.startswith("PRAGMA table_info"):
+                return super().execute("SELECT 0, 'x' WHERE 0")
+            return super().execute(sql, *a)
+    real = sqlite3.connect
+    monkeypatch.setattr(cc.sqlite3, "connect", lambda p, *a, **k: real(p, *a, factory=Stale, **k))
+    cc.init_concord(db).close()
+
+
+def test_a_call_queued_past_one_ttl_is_given_up_and_published(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._queue_pending(conn, 1, "complete", "gone-session", "ev")
+    conn.execute("UPDATE pool_pending SET queued_at='2000-01-01T00:00:00.000000Z'")
+    conn.commit()
+    cc._task_renew(conn, "C", remote=True)
+    assert board.calls == [] and _pending(conn, 1) == []
+    assert any("given up" in f and "complete #1" in f
+               for f in _findings_by(conn, cc.TASK_REAPER_SID))
+
+
+def test_reaped_taker_lease_is_released_before_the_next_take(tmp_path, monkeypatch):
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, 1, "dead", 0, "d", remote=True)
+    conn.execute("UPDATE pool_tasks SET lease_until='2000-01-01T00:00:00Z' WHERE id=1")
+    conn.commit()
+    assert cc._reap_pool(conn) == 1
+    assert [p["sid"] for p in _pending(conn, 1)] == ["dead"]
+    board.calls.clear()
+    assert cc._task_take(conn, 1, "B", 0, "b", remote=True) is True
+    assert board.paths() == ["/tasks/lease/release", "/tasks/lease"]
+    assert board.calls[0][1]["session_id"] == "dead" and board.calls[1] == _lease("B")
+    assert _pending(conn, 1) == []
+
+
+def test_end_session_commits_its_finding_first_and_queues_an_unanswered_release(
+        tmp_path, monkeypatch):
+    import sqlite3
+    conn, board, _ = _published(tmp_path, monkeypatch)
+    cc._task_take(conn, 1, "A", 0, "a", remote=True)
+    board.calls.clear()
+    on_disk = []
+
+    def watching(path, body, timeout=None):  # what a kill during this call would leave
+        with sqlite3.connect(str(tmp_path / "c.db")) as other:
+            on_disk.append(other.execute(
+                "SELECT COUNT(*) FROM findings WHERE session_id='A'").fetchone()[0])
+        return board(path, body, timeout)
+    monkeypatch.setattr(cc, "_tasks_post", watching)
+    released = cc._task_end_session(conn, "A", "session ended without closing it", remote=True)
+    assert [t["id"] for t in released] == [1]
+    assert on_disk == [1]
+    assert board.calls == [("/tasks/lease/release", {
+        "session_id": "A", "reason": "session ended without closing it"})]
+    assert _pending(conn, 1) == []
+    # a hung board: the hook returns inside its budget, the finding is on disk, and the
+    # release waits in the queue for the next heartbeat
+    cc._task_take(conn, 1, "A", 0, "a")
+    conn.execute("UPDATE pool_tasks SET remote_key=? WHERE id=1", (KEY,))
+    conn.commit()
+
+    def hung(path, body, timeout=None):
+        time.sleep(5)
+        return 0, {}
+    monkeypatch.setattr(cc, "_tasks_post", hung)
+    t0 = time.monotonic()
+    cc._task_end_session(conn, "A", "gone", remote=True)
+    assert time.monotonic() - t0 < cc.TASKS_TIMEOUT_SEC + 0.5
+    assert len(_findings_by(conn, "A")) == 2
+    assert _pending(conn, 1) == [{"op": "release", "sid": "A", "text": "gone"}]
+
+
+def test_bus_is_off_for_any_db_but_the_default(tmp_path, monkeypatch):
+    ns = argparse.Namespace(db="")
+    monkeypatch.delenv("GAIUS_CONCORD_DB", raising=False)
+    assert cc._bus_enabled(ns) is True
+    monkeypatch.setenv("GAIUS_CONCORD_DB", str(cc.CONCORD_DB))
+    assert cc._bus_enabled(ns) is True
+    monkeypatch.setenv("GAIUS_CONCORD_DB", str(tmp_path / "scratch.db"))
+    assert cc._bus_enabled(ns) is False
+    assert cc._bus_enabled(argparse.Namespace(db=str(tmp_path / "x.db"))) is False
+
+
+def test_scratch_db_cli_never_reaches_the_board(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("a --db run reached the board")
+    monkeypatch.setattr(cc, "_tasks_post", boom)
+    monkeypatch.delenv("GROK_AGENT", raising=False)
+    monkeypatch.delenv("GROK_SESSION_ID", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "A")
+    db = str(tmp_path / "c.db")
+    for argv in (["task", "add", "t", "--accept-human", "J"], ["task", "take", "1"],
+                 ["task", "accept", "1", "--accept-human", "J"], ["task", "renew"],
+                 ["task", "done", "1", "--evidence", "e"]):
+        try:
+            cc.cmd_concord(["--db", db] + argv)
+        except SystemExit as e:
+            assert e.code in (0, None)
+    monkeypatch.setenv("GAIUS_CONCORD_DB", db)  # the same sandbox, chosen by environment
+    for argv in (["task", "add", "u", "--accept-human", "J"], ["task", "take", "2"],
+                 ["task", "renew"], ["task", "done", "2"]):
+        try:
+            cc.cmd_concord(argv)
+        except SystemExit as e:
+            assert e.code in (0, None)
 
 
 # ── prompt-delta cursor: deliver-once, own-exclusion, steal surfacing ────────────────
@@ -797,3 +1882,489 @@ def test_claude_env_sid_unregistered_uses_pid_zero(tmp_path, monkeypatch):
     sid, pid, _name = cc._self_session()
     assert sid == "baton-sess"
     assert pid == 0
+
+
+# ── harness adapters: the roster's harness list is data, not a pair of calls ──
+
+def _write_cfg(tmp_path, monkeypatch, harnesses):
+    import yaml
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"concord": {"harnesses": harnesses}}))
+    monkeypatch.setenv("GAIUS_CONFIG", str(cfg))
+    return cfg
+
+
+def test_config_declared_harness_joins_the_registry(tmp_path, monkeypatch):
+    """A harness nobody wrote a reader for still reaches the roster."""
+    import json
+    import os
+    reg = tmp_path / "codex-live.json"
+    reg.write_text(json.dumps([
+        {"id": "cdx-1", "thread_name": "Assess TUI gaps", "pid": os.getpid(),
+         "cwd": "/tmp/ws", "updated_at": "2026-09-17T12:42:21.946088107Z"},
+    ]))
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "codex", "shape": "json-list", "path": str(reg)},
+    ])
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    by_id = {r["sessionId"]: r for r in cc._read_registry()}
+    assert by_id["cdx-1"]["harness"] == "codex"
+    assert by_id["cdx-1"]["name"] == "Assess TUI gaps"
+    assert by_id["cdx-1"]["alive"] is True
+    # 9-digit fraction must survive: %f tops out at 6 and a row that fails to
+    # parse reads as timestamp-less, which a freshness rule scores as dead.
+    assert cc._parse_ts(by_id["cdx-1"]["updatedAt"]) is not None
+
+
+def test_pidless_harness_is_judged_on_freshness_not_unknown_pid(tmp_path, monkeypatch):
+    """liveness:none must NOT inherit _pid_alive's "unknown is not dead"."""
+    import json
+    reg = tmp_path / "index.jsonl"
+    stale = "2020-01-01T00:00:00Z"
+    reg.write_text("\n".join([
+        json.dumps({"id": "fresh", "thread_name": "now", "updated_at": cc._utcnow()}),
+        json.dumps({"id": "old", "thread_name": "ancient", "updated_at": stale}),
+        json.dumps({"id": "undated", "thread_name": "no ts"}),
+    ]))
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "codex", "shape": "jsonl", "path": str(reg), "liveness": "none"},
+    ])
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    assert {r["sessionId"] for r in cc._read_registry()} == {"fresh", "old", "undated"}
+    live = {r["sessionId"] for r in cc._live_sessions()}
+    assert live == {"fresh"}, f"a thread index must not read as an immortal roster: {live}"
+
+
+def test_config_entry_replaces_a_builtin_harness(tmp_path, monkeypatch):
+    """A harness whose layout changes is correctable without a release."""
+    import json
+    import os
+    reg = tmp_path / "grok-new.json"
+    reg.write_text(json.dumps([
+        {"session_id": "grok-relocated", "pid": os.getpid(), "cwd": "/tmp/ws",
+         "opened_at": "2026-09-17T00:00:00Z"},
+    ]))
+    old = tmp_path / "grok-old.json"
+    old.write_text(json.dumps([
+        {"session_id": "grok-stale-path", "pid": os.getpid(), "cwd": "/tmp/ws",
+         "opened_at": "2026-09-17T00:00:00Z"},
+    ]))
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "grok", "shape": "json-list", "path": str(reg)},
+    ])
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(old))
+    ids = {r["sessionId"] for r in cc._read_registry()}
+    assert ids == {"grok-relocated"}
+    assert [a["name"] for a in cc._harness_adapters()].count("grok") == 1
+
+
+def test_one_broken_adapter_does_not_blank_the_roster(tmp_path, monkeypatch):
+    """A sibling you cannot see reads exactly like a sibling that is not there."""
+    import json
+    import os
+    claude_dir = tmp_path / "claude"
+    claude_dir.mkdir()
+    (claude_dir / f"{os.getpid()}.json").write_text(json.dumps({
+        "pid": os.getpid(), "sessionId": "claude-survivor", "name": "ansible-ab",
+        "status": "idle", "cwd": "/tmp/ws",
+    }))
+    broken = tmp_path / "broken.json"
+    broken.write_text("{ this is not json")
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "codex", "shape": "json-list", "path": str(broken)},
+        {"name": "ghost", "shape": "json-list", "path": str(tmp_path / "absent.json")},
+    ])
+    monkeypatch.setattr(cc, "SESSIONS_DIR", claude_dir)
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    assert {r["sessionId"] for r in cc._read_registry()} == {"claude-survivor"}
+
+
+def test_no_config_leaves_builtin_behaviour_identical(tmp_path, monkeypatch):
+    """The refactor is a seam, not a behaviour change, when nothing declares a harness."""
+    import json
+    import os
+    claude_dir = tmp_path / "claude"
+    claude_dir.mkdir()
+    (claude_dir / f"{os.getpid()}.json").write_text(json.dumps({
+        "pid": os.getpid(), "sessionId": "c1", "name": "n", "status": "idle", "cwd": "/w",
+    }))
+    active = tmp_path / "active.json"
+    active.write_text(json.dumps([
+        {"session_id": "g1", "pid": os.getpid(), "cwd": "/w",
+         "opened_at": "2026-07-29T00:00:00Z"},
+    ]))
+    monkeypatch.setenv("GAIUS_CONFIG", str(tmp_path / "absent-config.yaml"))
+    monkeypatch.setattr(cc, "SESSIONS_DIR", claude_dir)
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(active))
+    assert [a["name"] for a in cc._harness_adapters()] == ["claude", "grok"]
+    assert {r["sessionId"]: r["harness"] for r in cc._read_registry()} == {
+        "c1": "claude", "g1": "grok"}
+
+
+# ── expired tail: context on the roster, never an answer to "is this seat taken" ─
+
+def _codex_index(tmp_path, rows):
+    import json
+    reg = tmp_path / "index.jsonl"
+    reg.write_text("\n".join(json.dumps(r) for r in rows))
+    return reg
+
+
+def test_expired_tail_is_capped_and_newest_first(tmp_path, monkeypatch):
+    stale = ["2020-01-01T00:00:00Z", "2021-01-01T00:00:00Z",
+             "2022-01-01T00:00:00Z", "2023-01-01T00:00:00Z"]
+    reg = _codex_index(tmp_path, [
+        {"id": f"old-{i}", "thread_name": f"t{i}", "updated_at": ts}
+        for i, ts in enumerate(stale)
+    ])
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "codex", "shape": "jsonl", "path": str(reg), "liveness": "none"},
+    ])
+    import yaml
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"concord": {
+        "keep_expired": 2,
+        "harnesses": [{"name": "codex", "shape": "jsonl",
+                       "path": str(reg), "liveness": "none"}]}}))
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    tail = cc._recent_expired()
+    assert [r["sessionId"] for r in tail] == ["old-3", "old-2"], tail
+
+
+def test_expired_tail_never_leaks_into_live_sessions(tmp_path, monkeypatch):
+    """The tail is display only — claim reaping must not see it."""
+    reg = _codex_index(tmp_path, [
+        {"id": "fresh", "thread_name": "now", "updated_at": cc._utcnow()},
+        {"id": "gone", "thread_name": "old", "updated_at": "2020-01-01T00:00:00Z"},
+    ])
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "codex", "shape": "jsonl", "path": str(reg), "liveness": "none"},
+    ])
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    live = {r["sessionId"] for r in cc._live_sessions()}
+    tail = {r["sessionId"] for r in cc._recent_expired()}
+    assert live == {"fresh"}
+    assert tail == {"gone"}
+    assert not (live & tail), "a lease must not outlive the worker holding it"
+
+
+def test_keep_expired_zero_disables_the_tail(tmp_path, monkeypatch):
+    import yaml
+    reg = _codex_index(tmp_path, [
+        {"id": "gone", "thread_name": "old", "updated_at": "2020-01-01T00:00:00Z"},
+    ])
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"concord": {
+        "keep_expired": 0,
+        "harnesses": [{"name": "codex", "shape": "jsonl",
+                       "path": str(reg), "liveness": "none"}]}}))
+    monkeypatch.setenv("GAIUS_CONFIG", str(cfg))
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    assert cc._recent_expired() == []
+
+
+# ── finding add: write-time truncation must be visible to the author ───────────────
+
+def test_finding_add_warns_on_overlength_summary(tmp_path, capsys):
+    """SUMMARY_LIMIT is a storage cap. An over-length --summary still stores the
+    slice, but the author must be told: stderr names original vs stored length,
+    and --json grows truncated/original_len. The pull path stays silent."""
+    import json
+    db = str(tmp_path / "c.db")
+    cc.init_concord(db).close()
+    original_len = cc.SUMMARY_LIMIT + 40
+    summary = "x" * original_len
+    cc.cmd_concord(["--db", db, "finding", "add", "--json", "--summary", summary])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["truncated"] is True
+    assert payload["original_len"] == original_len
+    assert str(original_len) in captured.err
+    assert str(cc.SUMMARY_LIMIT) in captured.err
+    conn = cc.init_concord(db)
+    stored = conn.execute(
+        "SELECT summary FROM findings WHERE id=?", (payload["id"],)).fetchone()[0]
+    conn.close()
+    assert len(stored) == cc.SUMMARY_LIMIT
+
+
+# ── finding-publish doorbell (_notify_targets), 2026-09-21 ──────────────────────────
+# A finding that matters to ONE sibling used to reach them only on their next board
+# read, which is unbounded for a parked session (no hooks fire) and ~1,300 findings
+# deep for everyone else. These pin the addressing half: who to ring, and — just as
+# importantly — who NOT to.
+
+def test_notify_includes_the_exact_claim_holder(tmp_path):
+    """REGRESSION GUARD. _overlapping_claims SKIPS an exact resource match by design
+    (it hunts near-miss spellings the UNIQUE index cannot see). Building notification
+    on it alone silently drops the single most important target — the sibling holding
+    exactly the repo being filed against. This is the bug this test exists for."""
+    conn = cc.init_concord(str(tmp_path / "c.db"))
+    cc._try_claim(conn, "subsystem:artifact-api", "A", 0, "sessA", "", 3600)
+    got = cc._notify_targets(conn, "artifact-api", [], "me")
+    assert [t["holder"] for t in got] == ["sessA"]
+    assert got[0]["shared"] == ["exact"]
+
+
+def test_notify_includes_near_miss_spelling(tmp_path):
+    conn = cc.init_concord(str(tmp_path / "c.db"))
+    cc._try_claim(conn, "subsystem:artifact-scanner", "B", 0, "sessB", "", 3600)
+    got = cc._notify_targets(conn, "artifact-api", [], "me")
+    assert [t["holder"] for t in got] == ["sessB"]
+    assert got[0]["shared"] == ["artifact"]
+
+
+def test_notify_excludes_unrelated_and_self(tmp_path):
+    """The whole point of gating on overlap: a board this deep cannot afford to ring
+    everyone. An unrelated lane, and the publisher's own claim, must stay silent."""
+    conn = cc.init_concord(str(tmp_path / "c.db"))
+    cc._try_claim(conn, "subsystem:chainwatch", "C", 0, "sessC", "", 3600)
+    cc._try_claim(conn, "subsystem:artifact-api", "me", 0, "myself", "", 3600)
+    assert cc._notify_targets(conn, "artifact-api", [], "me") == []
+
+
+def test_notify_dedupes_a_session_holding_two_matching_claims(tmp_path):
+    conn = cc.init_concord(str(tmp_path / "c.db"))
+    cc._try_claim(conn, "subsystem:artifact-api", "D", 0, "sessD", "", 3600)
+    cc._try_claim(conn, "subsystem:artifact-scanner", "D", 0, "sessD", "", 3600)
+    got = cc._notify_targets(conn, "artifact-api", [], "me")
+    assert len(got) == 1 and got[0]["holder"] == "sessD"
+
+
+def test_notify_is_empty_without_a_repo(tmp_path):
+    """--repo is optional on `finding add`; with nothing to match on, ring nobody
+    rather than falling back to a broadcast."""
+    conn = cc.init_concord(str(tmp_path / "c.db"))
+    cc._try_claim(conn, "subsystem:artifact-api", "E", 0, "sessE", "", 3600)
+    assert cc._notify_targets(conn, "", [], "me") == []
+
+
+def test_notify_severity_gate_and_optout(tmp_path, capsys):
+    """End-to-end through the CLI: only major/critical ring, and --no-notify wins."""
+    import argparse
+    db = str(tmp_path / "c.db")
+    conn = cc.init_concord(db)
+    cc._try_claim(conn, "subsystem:artifact-api", "F", 0, "sessF", "", 3600)
+    conn.close()
+
+    def publish(sev, no_notify=False):
+        cc._concord_finding_add(argparse.Namespace(
+            db=db, summary="x", files="", severity=sev, repo="artifact-api",
+            no_notify=no_notify, json=False))
+        return capsys.readouterr().out
+
+    assert "RING THESE SESSIONS" in publish("major")
+    assert "RING THESE SESSIONS" in publish("critical")
+    assert "RING THESE SESSIONS" not in publish("info")
+    assert "RING THESE SESSIONS" not in publish("minor")
+    assert "RING THESE SESSIONS" not in publish("major", no_notify=True)
+
+
+def test_notify_never_costs_the_finding(tmp_path, capsys):
+    """The finding is committed BEFORE targets are resolved. Even if notification
+    blows up, the publish must stand — an advisory must never be able to eat data."""
+    import argparse
+    db = str(tmp_path / "c.db")
+    cc.init_concord(db).close()
+    orig = cc._notify_targets
+    cc._notify_targets = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    try:
+        cc._concord_finding_add(argparse.Namespace(
+            db=db, summary="survives", files="", severity="major",
+            repo="artifact-api", no_notify=False, json=False))
+    finally:
+        cc._notify_targets = orig
+    assert "finding published" in capsys.readouterr().out
+    conn = cc.init_concord(db)
+    assert conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 1
+    conn.close()
+
+
+# ── finding expire: open findings close themselves unless someone owns them ─────────
+# J 2026-11-26 ("Findings expire or get an owner"): nothing closed an open finding, so the
+# board held ~2,000 of them behind a newest-N list. An open finding untouched for its
+# severity's TTL (info 7d, minor 14d, major 30d) goes stale; critical, reviewing and unknown
+# severities never do. Every test here fails on the code before `finding expire` existed.
+
+from datetime import datetime, timedelta, timezone
+
+from tests.test_concord_bus import A, B, LOCAL, FakeConcord
+
+_DAY = 86400
+
+
+def _expiry_db(tmp_path, *rows):
+    """rows: (id, severity, status, created_at, updated_at). Returns the db path."""
+    db = str(tmp_path / "c.db")
+    conn = cc.init_concord(db)
+    for fid, sev, status, created, updated in rows:
+        conn.execute(
+            "INSERT INTO findings (id, session_id, summary, severity, status, created_at, "
+            "updated_at) VALUES (?,?,?,?,?,?,?)",
+            (fid, "sib", f"finding {fid}", sev, status, created, updated))
+    conn.commit()
+    conn.close()
+    return db
+
+
+def _expire(db, apply=False):
+    return cc.cmd_concord(["--db", db, "finding", "expire"] + (["--apply"] if apply else []))
+
+
+def _rows(db):
+    conn = cc.init_concord(db)
+    out = {r[0]: r[1:] for r in conn.execute(
+        "SELECT id, status, reviewer, updated_at FROM findings")}
+    conn.close()
+    return out
+
+
+def _snapshot(db):
+    conn = cc.init_concord(db)
+    out = conn.execute("SELECT * FROM findings ORDER BY id").fetchall()
+    conn.close()
+    return out
+
+
+@pytest.mark.parametrize("sev, days", [("info", 7), ("minor", 14), ("major", 30)])
+def test_finding_expire_each_tier_at_its_ttl_and_not_a_day_before(tmp_path, capsys, sev, days):
+    at = cc._utc_ago(days * _DAY)
+    early = cc._utc_ago((days - 1) * _DAY)
+    db = _expiry_db(tmp_path, ("at-ttl", sev, "open", at, at),
+                    ("day-early", sev, "open", early, early))
+    assert _expire(db, apply=True) == 0
+    rows = _rows(db)
+    assert rows["at-ttl"][:2] == ("stale", "auto-expire")
+    assert rows["at-ttl"][2] > at  # updated_at stamped now
+    assert rows["day-early"] == ("open", "", early)
+    assert f"{sev} 1 (>={days}d)" in capsys.readouterr().out
+    # The boundary is the TTL itself, not a day-rounded age: one second short stays open.
+    t0 = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    conn = cc.init_concord(db)
+    conn.execute("UPDATE findings SET status='open', created_at=?, updated_at=?",
+                 ("2026-10-01T00:00:00.000000Z",) * 2)
+    ttl = timedelta(days=days)
+    assert cc._expire_plan(conn, now=t0 + ttl - timedelta(seconds=1))[0] == []
+    assert len(cc._expire_plan(conn, now=t0 + ttl)[0]) == 2
+    conn.close()
+
+
+def test_finding_expire_never_touches_critical_reviewing_or_unknown(tmp_path):
+    old = cc._utc_ago(400 * _DAY)
+    rows = [("crit", "critical", "open"), ("rev-info", "info", "reviewing"),
+            ("rev-major", "major", "reviewing"), ("unknown", "urgent", "open"),
+            ("blank", "", "open"), ("null-sev", None, "open"),
+            ("confirmed", "info", "confirmed"), ("refuted", "info", "refuted"),
+            ("stale", "info", "stale")]
+    db = _expiry_db(tmp_path, *[(f, s, st, old, old) for f, s, st in rows],
+                    # a timestamp that does not parse keeps the row open, even beside an
+                    # old one that does (it may be a reopen in a format this cannot read)
+                    ("bad-ts", "info", "open", "last tuesday", "last tuesday"),
+                    ("half-bad", "info", "open", old, "last tuesday"))
+    before = _snapshot(db)
+    conn = cc.init_concord(db)
+    assert cc._expire_plan(conn)[0] == []  # not even planned, whatever the UPDATE guards
+    conn.close()
+    assert _expire(db, apply=True) == 0
+    assert _snapshot(db) == before
+
+
+def test_finding_expire_reads_the_clusters_nanosecond_timestamps(tmp_path):
+    """A finding pulled from the cluster keeps the server's timestamp, which can carry
+    nanoseconds (one such row was on the live board 11-26). It must still expire."""
+    ns = "2026-09-17T03:11:15.495911044Z"
+    db = _expiry_db(tmp_path, ("pulled", "info", "open", ns, ns))
+    assert _expire(db, apply=True) == 0
+    assert _rows(db)["pulled"][0] == "stale"
+
+
+def test_finding_expire_reopen_restarts_the_clock(tmp_path):
+    old = cc._utc_ago(40 * _DAY)
+    db = _expiry_db(tmp_path, ("f-reopen", "info", "open", old, old))
+    _expire(db, apply=True)
+    assert _rows(db)["f-reopen"][0] == "stale"
+    cc.cmd_concord(["--db", db, "finding", "review", "f-reopen", "--status", "open",
+                    "--reviewer", "J"])
+    _expire(db, apply=True)  # the next nightly, right after the reopen
+    status, reviewer, reopened = _rows(db)["f-reopen"]
+    assert (status, reviewer) == ("open", "J")
+    # created_at is still 40 days back; only a full TTL after the reopen expires it again.
+    t = cc._parse_ts(reopened)
+    conn = cc.init_concord(db)
+    assert cc._expire_plan(conn, now=t + timedelta(days=7) - timedelta(seconds=1))[0] == []
+    assert [p[0] for p in cc._expire_plan(conn, now=t + timedelta(days=7))[0]] == ["f-reopen"]
+    conn.close()
+
+
+def test_finding_expire_dry_run_changes_nothing(tmp_path, capsys):
+    old = cc._utc_ago(90 * _DAY)
+    db = _expiry_db(tmp_path, *[(f"f-{s}", s, "open", old, old)
+                                for s in ("info", "minor", "major", "critical")])
+    before = _snapshot(db)
+    assert _expire(db) == 0
+    out = capsys.readouterr().out
+    assert "3 of 4 open finding(s) past their TTL" in out and "dry run" in out
+    assert _snapshot(db) == before
+
+
+def test_finding_expire_apply_twice_is_idempotent(tmp_path, capsys):
+    old = cc._utc_ago(90 * _DAY)
+    fresh = cc._utcnow()
+    db = _expiry_db(tmp_path, ("old-info", "info", "open", old, old),
+                    ("old-major", "major", "open", old, old),
+                    ("fresh-info", "info", "open", fresh, fresh))
+    _expire(db, apply=True)
+    after_first = _snapshot(db)
+    assert {k: v[0] for k, v in _rows(db).items()} == {
+        "old-info": "stale", "old-major": "stale", "fresh-info": "open"}
+    capsys.readouterr()
+    _expire(db, apply=True)
+    assert "applied: 0 finding(s)" in capsys.readouterr().out
+    assert _snapshot(db) == after_first  # updated_at not re-stamped either
+
+
+@pytest.fixture
+def _cluster(tmp_path, monkeypatch):
+    fc = FakeConcord()
+    monkeypatch.setattr(cc, "_read_registry", lambda: list(LOCAL))
+    monkeypatch.setattr(cc, "_self_session", lambda: (A, 0, "ansible-02"))
+    monkeypatch.setattr(cc, "_git_info", lambda cwd: ("ansible", "main"))
+    monkeypatch.setattr(cc, "_bus_cfg", lambda: (fc.url, {"Content-Type": "application/json"}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    yield fc
+    fc.close()
+
+
+def test_sync_pull_does_not_resurrect_an_expired_finding(tmp_path, _cluster):
+    """The cluster ring still holds these findings as open. A later sync pulls with INSERT
+    OR IGNORE (and skips same-author same-text copies under a server id), so the local
+    expiry stands; and the push half never re-sends an old row."""
+    old = cc._utc_ago(40 * _DAY)
+    uid = "11111111-2222-4333-8444-555555555555"
+    db = str(tmp_path / "c.db")
+    conn = cc.init_concord(db)
+    conn.execute("INSERT INTO findings (id, session_id, repo, summary, files, severity, status, "
+                 "reviewer, created_at, updated_at, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 (uid, B, "ansible", "old open finding", "[]", "info", "open", "", old, old, old))
+    conn.commit()
+    conn.close()
+    _expire(db, apply=True)
+    expired = _rows(db)[uid]
+    assert expired[:2] == ("stale", "auto-expire")
+    _cluster.new_findings = [
+        # same id, text that differs from the local copy: only INSERT OR IGNORE stops it
+        {"id": uid, "session_id": B, "summary": "old open finding (cluster copy)",
+         "severity": "info", "status": "open", "created_at": old, "updated_at": old},
+        # same author and text under a server id: the same-text skip stops it
+        {"id": "server-assigned-id", "session_id": B, "summary": "old open finding",
+         "severity": "info", "status": "open", "created_at": old, "updated_at": old},
+    ]
+    cc._concord_sync(argparse.Namespace(db=db, quiet=True, timeout=4))
+    assert _rows(db) == {uid: expired}
+    assert _cluster.findings == []

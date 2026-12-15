@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 
+from gaius.settings import control_plane_harness
+
 _DEFAULT_MODEL = "claude-haiku-4-5-20251001"
 
 # Tokens that mark a genuinely irreversible / outward-facing op. If the authored body mentions
@@ -52,6 +54,15 @@ flight" — NEVER as a step to run under "Next action". Set destructive_pending:
 such op is pending. A handoff is context, not authorization."""
 
 
+def _codex_instructions_config():
+    """`-c` value for `codex exec`: TOML literal developer_instructions.
+
+    Codex parses the value as TOML. A ''' literal keeps the template
+    verbatim (no backslash escapes). The template must not contain '''.
+    """
+    return "developer_instructions='''" + _BATON_TEMPLATE + "'''"
+
+
 def _read_tail(path, nbytes):
     """Return the last nbytes of a (possibly large) transcript, decoded lossily. '' on error."""
     try:
@@ -66,13 +77,41 @@ def _read_tail(path, nbytes):
 
 
 def _author_body(skill, transcript, model, timeout, tail_bytes):
-    """Author a handoff body via a cheap safe-mode claude child. Returns '' on any failure.
+    """Author a handoff body via a cheap headless child. Returns '' on any failure.
 
-    --safe-mode is MANDATORY: a default child hangs ~2min on SessionStart hooks + MCP load;
-    safe-mode returns in a few seconds and keeps OAuth. No tools, print-and-exit — read-only.
+    Claude path: --safe-mode is MANDATORY: a default child hangs ~2min on
+    SessionStart hooks + MCP load; safe-mode returns in a few seconds and
+    keeps OAuth. No tools, print-and-exit — read-only. Argv is byte-identical
+    to the pre-control-plane form.
+
+    Grok path: grok has no documented --safe-mode equivalent. Headless
+    --max-turns 1 and --tools "" (empty allowlist; MCP meta-tools still
+    remain per grok's headless docs) are the print-and-exit analogue.
+    --append-system-prompt (documented alias of --rules) carries
+    _BATON_TEMPLATE. When model is _DEFAULT_MODEL (the claude haiku id),
+    --model is omitted so grok uses its own default.
+
+    Codex path: `codex exec` is the headless form. `--disable hooks` stops
+    SessionStart and the other hook events (do not pass
+    --dangerously-bypass-hook-trust). `--sandbox read-only` blocks
+    model-generated writes. `--ephemeral` avoids leaving a child thread,
+    and `--ignore-rules` prevents a project AGENTS file from changing the
+    summarizer contract. `--skip-git-repo-check` is required: exec exits
+    before the model call outside a Codex-trusted directory.
+    There is no --append-system-prompt; `-c developer_instructions='''...'''`
+    carries _BATON_TEMPLATE as a TOML literal (first developer message).
+    When model is _DEFAULT_MODEL (the Claude haiku id), --model is omitted
+    so Codex does not inherit it. stdin is DEVNULL so a piped parent is
+    not appended as a <stdin> block.
     """
-    claude = shutil.which("claude")
-    if not claude:
+    harness = control_plane_harness()
+    if harness == "codex":
+        exe = shutil.which("codex")
+    elif harness == "grok":
+        exe = shutil.which("grok")
+    else:
+        exe = shutil.which("claude")
+    if not exe:
         return ""
     tail = _read_tail(transcript, tail_bytes) if transcript else ""
     if not tail:
@@ -82,10 +121,30 @@ def _author_body(skill, transcript, model, timeout, tail_bytes):
         "HANDOFF STATE per the format in your system prompt so a successor can continue.\n\n"
         + tail
     )
-    cmd = [claude, "-p", "--safe-mode", "--model", model,
-           "--output-format", "text", "--append-system-prompt", _BATON_TEMPLATE, prompt]
+    if harness == "codex":
+        cmd = [exe, "exec", "--sandbox", "read-only", "--disable", "hooks",
+               "--ephemeral", "--ignore-rules", "--skip-git-repo-check",
+               "-c", _codex_instructions_config()]
+        if model != _DEFAULT_MODEL:
+            cmd += ["--model", model]
+        cmd.append(prompt)
+    elif harness == "grok":
+        cmd = [exe, "-p", prompt, "--output-format", "plain",
+               "--max-turns", "1", "--tools", "",
+               "--append-system-prompt", _BATON_TEMPLATE]
+        if model != _DEFAULT_MODEL:
+            cmd += ["--model", model]
+    else:
+        cmd = [exe, "-p", "--safe-mode", "--model", model,
+               "--output-format", "text", "--append-system-prompt", _BATON_TEMPLATE, prompt]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if harness == "codex":
+            r = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+                stdin=subprocess.DEVNULL,
+            )
+        else:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
     except Exception:
@@ -276,4 +335,3 @@ def cmd_baton(args):
     del args
     sys.stderr.write(_TOMBSTONE)
     return 2
-

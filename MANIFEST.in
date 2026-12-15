@@ -1,0 +1,7 @@
+include CHANGELOG.md CONTRIBUTING.md SECURITY.md
+include gaius_cli mnemosyne mnemos-audit kg.py schema_update.sql
+include .github/leak-patterns.b64 .claude-plugin/plugin.json .mcp.json
+recursive-include docs *.md
+recursive-include skills *.md
+recursive-include hooks *.sh *.json *.py
+recursive-include tests *.py

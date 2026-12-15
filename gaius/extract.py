@@ -74,8 +74,74 @@ GEMINI_CREDENTIAL_PATTERNS = ("FORGEJO_TOKEN=", "forgejo_token=", "_TOKEN=", "pa
 # 40-char git SHA, an image digest and a Forgejo PAT are shape-identical, and
 # rejecting that class destroys every commit hash in the corpus. Context-gated
 # tier-2 matching is voice.py's job on user prose; here the corpus wins.
-RE_SECRET_PREFIX = re.compile(
-    r"("
+#
+# Left edge for a prefix that can close an ordinary word: "sk-" ends task-,
+# disk- and risk-, so with no edge every 20-character id after one of those
+# matched. No letter or digit may sit directly before the prefix, unless that
+# character is the last one of an escape. Escapes are kept because callers search
+# escaped text: telemetry redacts canonical JSON, where a key at the start of a
+# line follows `\n`, and transcripts carry URL-encoded and colour-coded output.
+_WORD_START = (
+    r"(?<![A-Za-z0-9]"
+    r"(?<!\\[bfnrt])"                                 # JSON short escape: \nsk-…
+    r"(?<!\\u[0-9A-Fa-f]{4})"                         # JSON \u escape
+    r"(?<!%[0-9A-Fa-f]{2})"                           # URL encoding: Bearer%20sk-…
+    r"(?<![0-9;\[][mK]))"                             # ANSI colour/erase: ESC[1msk-…
+)
+
+# Start guards for the two alternatives that open on a character class instead
+# of a literal. The terraform token and the basic-auth URL scheme each scan the
+# whole letter/digit run they start in, and the engine retries them at every
+# position of that run, so 100k characters of `a-` or `a` took 4 to 15 seconds.
+# A guard skips a position only where the same alternative would already have
+# matched earlier in the same search, so no match changes:
+# test_secret_prefix_linear.py runs the guarded pattern against the unguarded
+# one. "Earlier in the same search" fails where finditer/sub restart after a
+# match. Only a few alternatives can stop inside a letter/digit run: the
+# fixed-length AKIA, shpat_ and key- tails, the 40+ character hex and uppercase
+# tails of dop_v1_, K10 and AGE (taken as a superset), and the PEM header.
+# _MID_RUN_END lets both guards through at those ends; a new alternative with a
+# fixed-length or hex/uppercase-only tail belongs in it too. Separately, the sk-
+# alternative now tests its literal before _WORD_START, whose four lookbehinds
+# had run at every character, which pays for the guards on ordinary text.
+_MID_RUN_END = (
+    r"(?:(?<=[A-Z0-9]{3})(?:(?<=(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16})|(?<=PRIVATE KEY)"
+    r"|(?![A-Z0-9])(?<=[A-Z0-9]{40}))"
+    r"|(?<=[a-f0-9]{16})(?:(?<=shpat_[a-f0-9]{32})|(?<=key-[a-f0-9]{32})"
+    r"|(?![a-f0-9])(?<=[a-f0-9]{40})))"
+)
+# Terraform: only at the start of a letter/digit run, or where a match ended.
+_TERRAFORM_START = r"(?=[A-Za-z0-9]{14})(?=(?<![A-Za-z0-9])|" + _MID_RUN_END + r")"
+# Every other alternative that can stop inside a URL scheme stops before one of
+# `-.+`, after at least 16 (`-`) or 10 (`.`, `+`) tail characters that exclude
+# it. The shortest such match is 15 characters long, which is why the window
+# below needs no start-of-text case. The differential test samples every
+# alternative, so a new one with a shorter or other-shaped tail fails it.
+_MATCH_END = (
+    _MID_RUN_END
+    + r"|(?=-)(?<=[A-Za-z0-9_+/=]{16})"
+    r"|(?=\.)(?<=[A-Za-z0-9_+/=-]{10})"
+    r"|(?=\+)(?<=[A-Za-z0-9_.~-]{10})"
+)
+# URL scheme: skip a letter when the scheme could have started at the letter
+# before it, or at a letter before a gap of up to 14 characters of `0-9+.-`,
+# and no match can have ended in between. One-character gaps (`a-b`, `abc.def`,
+# `x86`) are spelled out; longer ones scan a 15-character window.
+_SCHEME_GAP1 = (
+    r"(?<!PRIVATE KEY.)(?:"
+    r"(?<=[a-zA-Z]-)(?<![A-Za-z0-9_+/=]{16}-)"
+    r"|(?<=[a-zA-Z]\.)(?<![A-Za-z0-9_+/=-]{10}\.)"
+    r"|(?<=[a-zA-Z]\+)(?<![A-Za-z0-9_.~-]{10}\+)"
+    r"|(?<=[a-zA-Z][0-9])(?<!(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}.)"
+    r"(?<!shpat_[a-f0-9]{32}.)(?<!key-[a-f0-9]{32}.)(?!" + _MID_RUN_END + r"))"
+)
+_SCHEME_GAPS = "|".join(rf"(?<=[a-zA-Z][0-9+.-]{{{j}}})" for j in range(2, 15))
+_URL_SCHEME_START = (
+    r"(?=[a-zA-Z])(?!(?<=[g-z])|(?<=[A-Za-f])(?!" + _MID_RUN_END + r")"
+    r"|(?<=[0-9+.-])(?:" + _SCHEME_GAP1 + r"|(?<=[0-9+.-]{2})(?:" + _SCHEME_GAPS + r")"
+    r"(?<!(?=[\s\S]{0,15}(?:" + _MATCH_END + r"))[\s\S]{15})))"
+)
+_PREFIX_GIT = (
     # ── git forges / CI ──
     r"gh[pousr]_[A-Za-z0-9]{20,}"                     # github classic pat/oauth/app/refresh
     r"|github_pat_[A-Za-z0-9_]{20,}"                  # github fine-grained pat
@@ -85,8 +151,10 @@ RE_SECRET_PREFIX = re.compile(
     # ── payments / SaaS ──
     r"|[sr]k_(live|test)_[A-Za-z0-9]{16,}"            # stripe secret/restricted (UNDERSCORE)
     r"|whsec_[A-Za-z0-9]{16,}"                        # stripe webhook signing secret
-    r"|sk-[A-Za-z0-9_-]{20,}"                         # openai / anthropic (HYPHEN), incl. sk-ant-
-    r"|xai-[A-Za-z0-9]{20,}"                          # xai / grok — the estate's OWN provider
+)
+_PREFIX_SK = re.compile(r"(?=sk-)" + _WORD_START + r"sk-[A-Za-z0-9_-]{20,}")
+_PREFIX_CLOUD = (
+    r"xai-[A-Za-z0-9]{20,}"                          # xai / grok — the estate's OWN provider
     r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"    # sendgrid
     r"|shpat_[a-f0-9]{32}"                            # shopify admin
     r"|EAAA[A-Za-z0-9_-]{20,}"                        # square
@@ -102,11 +170,18 @@ RE_SECRET_PREFIX = re.compile(
     r"|1//[A-Za-z0-9_-]{20,}"                         # google oauth refresh (never expires)
     r"|dop_v1_[a-f0-9]{40,}"                          # digitalocean pat
     r"|8Q~[A-Za-z0-9._~-]{30,}"                       # azure client secret (new format)
-    r"|[A-Za-z0-9]{14,}\.atlasv1\.[A-Za-z0-9_-]{40,}" # terraform cloud
+)
+_PREFIX_TERRAFORM = re.compile(
+    _TERRAFORM_START
+    + r"[A-Za-z0-9]{14,}\.atlasv1\.[A-Za-z0-9_-]{40,}"  # terraform cloud
+)
+_PREFIX_OTHER = (
     # ── this estate ──
-    r"|hv[sb]\.[A-Za-z0-9_-]{20,}"                    # openbao / vault service+batch tokens
+    r"hv[sb]\.[A-Za-z0-9_-]{20,}"                    # openbao / vault service+batch tokens
     r"|tskey-(auth|api|client)-[A-Za-z0-9-]{10,}"     # tailscale / headscale
     r"|K10[a-f0-9]{40,}"                              # k3s node token
+    r"|k0orch_[A-Za-z0-9_-]{40,}"                     # orchestrator AGENTS_API_KEY (prefixed from the 10-07 rotation)
+    r"|k0otlp_[A-Za-z0-9]{32,}"                       # otlp/edge bearer token (playbook 13 admits only this shape)
     r"|\$ANSIBLE_VAULT;"                              # ansible vault blob header
     # ── structural ──
     r"|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}"     # JWT (dotted)
@@ -115,16 +190,55 @@ RE_SECRET_PREFIX = re.compile(
     r"|AGE-SECRET-KEY-1[A-Z0-9]{40,}"
     r"|hooks\.slack\.com/services/"                   # webhook URLs are bearer creds
     r"|discord(app)?\.com/api/webhooks/"
-    r"|[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s:@]+@"  # basic-auth in a URL
-    r")"
+)
+_PREFIX_URL = re.compile(
+    _URL_SCHEME_START
+    + r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s:@]+@"  # basic-auth in a URL
+)
+# Preserve order, captures and restart behavior for redaction and finditer.
+RE_SECRET_PREFIX = re.compile("(" + "|".join((
+    _PREFIX_GIT, _PREFIX_SK.pattern, _PREFIX_CLOUD, _PREFIX_TERRAFORM.pattern,
+    _PREFIX_OTHER, _PREFIX_URL.pattern,
+)) + ")")
+
+# For a yes/no scan, the three alternatives with zero-width start guards only
+# need to run if their mandatory literals are present. Python can then accelerate
+# the remainder with a first-character set, instead of trying every alternative
+# at every offset of every fact. All patterns still see the entire original text.
+_LITERAL_PREFIXES = re.compile("|".join((_PREFIX_GIT, _PREFIX_CLOUD, _PREFIX_OTHER)))
+
+# AWS-style secret keys (AWS_SECRET_ACCESS_KEY, MINIO_…, secretAccessKey) WITH a
+# value. The value carries no vendor prefix, so the name has to mark it. Group 1
+# is the kept name, with the `set ` or `--` that leads it: after `set NAME`
+# (`aws configure set …`) or a `--…-secret-access-key` flag, a space separates
+# too, never before a `-flag`. `\\?` takes canonical JSON's escaped quotes. A
+# name with no value (prose, a grep, `*_SECRET_ACCESS_KEY_FILE=/path`) is no
+# match. One object, two users: telemetry._REDACT_PATTERNS masks with it and
+# has_credential() drops on it, so the two cannot drift apart.
+#
+# _FLAG_RUN_START keeps the `--` flag branch linear. Opened at every `--`, it
+# scanned the rest of the `[\w-]` run each time, so 20k characters of `-` took
+# ~27 s and of `--a` ~10 s. Within one run, a flag match from any later `--`
+# is also a flag match from the first `--` (its `[\w-]*?` covers the later
+# one's), so the branch now opens only at the start of a run and walks to that
+# run's first `--`. The match can start earlier, but group 1 runs from the
+# match start to the name, so the text redact_args writes is unchanged, and the
+# match ends where it did. tests/test_aws_secret_key_linear.py pins both.
+_FLAG_RUN_START = r"(?<![\w-])(?:(?!--)[\w-])*"
+RE_AWS_SECRET_ACCESS_KEY = re.compile(
+    r"(?i)((\bset\s+(?:[\w-]+\.)*|" + _FLAG_RUN_START
+    + r"--[\w-]*?)?\b[a-z0-9_]*secret[_-]?access[_-]?key)\b"
+    r"(?:\\?['\"])?(?(2)\s+(?!-)|\s*[:=]\s*)(?:\\?['\"])?"
+    r"(?!\[REDACTED\])[^\s'\",;&]{6,}(?<!\\)"
 )
 
 
 def has_credential(text: str) -> bool:
     """True if text carries credential MATERIAL (not merely talk about one).
 
-    Union of the vendor-shape regex and the legacy GEMINI_CREDENTIAL_PATTERNS
-    `key=` substrings, so existing callers keep their old coverage and gain the
+    Union of the vendor-shape regex, the AWS secret-access-key assignment that
+    telemetry redacts, and the legacy GEMINI_CREDENTIAL_PATTERNS `key=`
+    substrings, so existing callers keep their old coverage and gain the
     vendor prefixes they never had.
 
     Prose describing a leak ("the token was visible in kubectl describe") is
@@ -133,7 +247,16 @@ def has_credential(text: str) -> bool:
     """
     if not text:
         return False
-    if RE_SECRET_PREFIX.search(text):
+    if (_LITERAL_PREFIXES.search(text)
+            or ("sk-" in text and _PREFIX_SK.search(text))
+            or (".atlasv1." in text and _PREFIX_TERRAFORM.search(text))
+            or ("@" in text and "://" in text and _PREFIX_URL.search(text))):
+        return True
+    # These are the only separators in the mandatory secret[_-]?access.
+    # casefold handles Unicode IGNORECASE equivalence (including long s).
+    folded = text.casefold()
+    if (("secretaccess" in folded or "secret_access" in folded or "secret-access" in folded)
+            and RE_AWS_SECRET_ACCESS_KEY.search(text)):
         return True
     return any(pat in text for pat in GEMINI_CREDENTIAL_PATTERNS)
 

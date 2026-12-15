@@ -28,6 +28,8 @@ import pytest
 
 from gaius.extract import (
     FINDING_PATTERNS,
+    RE_AWS_SECRET_ACCESS_KEY,
+    RE_SECRET_PREFIX,
     classify_finding,
     has_credential,
 )
@@ -63,6 +65,20 @@ MUST_DROP = [
     "postgres://svcuser:hunter2correcthorse@db.example.com:5432/appdb",
     "AIzaSy" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7",
     "K10" + "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2",
+    "k0orch_" + "Zq3-Lm8_Vb2nXc7Rt5Yw1Hk9Jd4Fg6Sa0Pe3Uo8Ii2T",
+    # otlp/edge token as playbook 13 tells you to generate it (64 hex), and the
+    # shortest one its assert admits (32 letters and digits).
+    "k0otlp_" + "0123456789abcdef" * 4,
+    "k0otlp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",
+    # AWS-style secret keys: no vendor prefix, so the NAME marks the value. The
+    # same object telemetry masks with, in every form it masks.
+    "aws_secret_access_key=" + "FAKEfake" * 5,
+    "AWS_SECRET_ACCESS_KEY: " + "FAKEfake" * 5,
+    "export MINIO_SECRET_ACCESS_KEY='" + "FAKEfake" * 5 + "'",
+    '{"secretAccessKey": "' + "FAKEfake" * 5 + '"}',
+    "aws configure set aws_secret_access_key " + "FAKEfake" * 5,
+    "rclone lsd r2: --s3-secret-access-key " + "FAKEfake" * 5,
+    "--secret-access-key " + "FAKEfake" * 5,
 ]
 
 # Prose ABOUT a leak (the valuable lesson) and shape-alikes that are NOT secrets.
@@ -76,7 +92,59 @@ MUST_KEEP = [
     "Pinned the image to sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 to stop the roll.",
     # A UUID.
     "Session 04468458-95cc-41f2-ba1b-463256f24c11 showed the CronJob pod answering as a live endpoint.",
+    # The orchestrator key prefix named in prose, with no key body after it.
+    "Rotated AGENTS_API_KEY to the k0orch_ prefix so the scrubber can see it (k0orch_rotation_runbook).",
+    # Near-miss: the otlp/edge prefix with a 31-character tail, one short of the
+    # 32 that playbook 13 requires, so no token it accepts looks like this.
+    "k0otlp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p",
+    # The prefix in prose, and a snake_case name past 32 characters: the token
+    # alphabet is letters and digits only, so an underscore ends the match. Split
+    # so the name does not read as a token to the collector-shape push scan.
+    "Every otlp/edge token carries the k0otlp_ prefix (see k0otlp_"
+    + "edge_door_rotation_runbook_step_four).",
+    # Ids whose word ends in "sk-" (concord 5368d5cb): the tail after it is 20+
+    # key-alphabet characters, so an `sk-` prefix with no left edge read each one
+    # as an OpenAI/Anthropic key. The disk- slug is a real memory-file name.
+    "Claimed task-" + "20261012-build-boundary-fix in concord before the spawn.",
+    "See troubleshooting/usb-disk-" + "reenumerates-stale-mount-kills-technitium.md first.",
+    "Filed under risk-" + "register-2026-10-12-quarterly-review for J.",
+    # AWS secret-key NAMES with no value: prose, a grep, a *_FILE path, a flag
+    # that reads stdin, and a value telemetry already masked.
+    "Rotated the AWS_SECRET_ACCESS_KEY after it was visible in kubectl describe on the runner.",
+    "grep -rn aws_secret_access_key inventory/ found it in two group_vars files.",
+    "The pod reads AWS_SECRET_ACCESS_KEY_FILE=/run/secrets/r2 instead of an env value.",
+    "gh secret set AWS_SECRET_ACCESS_KEY --repo example/widget reads the value from stdin.",
+    "The stored row reads AWS_SECRET_ACCESS_KEY=[REDACTED], as it should.",
 ]
+
+# `sk-` keys in every place one is written. "@KEY@" stands for the key. The last
+# six put a letter or digit right before "sk", but that character ends an
+# escape, so the key still starts there.
+SK_KEYS = [
+    "sk-ant-api03-" + "FAKEfake" * 4,
+    "sk-proj-" + "FAKEfake" * 4,
+    "sk-" + "FAKEfake" * 4,
+]
+SK_CONTEXTS = [
+    "@KEY@",
+    "first line\n@KEY@",
+    "OPENAI_API_KEY=@KEY@",
+    "x-api-key:@KEY@",
+    "export KEY='@KEY@'",
+    'KEY="@KEY@"',
+    "the key is @KEY@ here",
+    "Authorization: Bearer @KEY@",
+    "client(@KEY@)",
+    '{"api_key": "@KEY@"}',
+    '{"command":"cat <<EOF\\n@KEY@\\nEOF"}',          # JSON-escaped newline
+    '{"out":"a\\t@KEY@"}',                            # JSON-escaped tab
+    '{"out":"\\u00a0@KEY@"}',                         # JSON \u escape
+    "curl -H Authorization:Bearer%20@KEY@",           # URL-encoded space
+    "https://x/?q=key%3D@KEY@",                       # URL-encoded =
+    "\x1b[01;31m\x1b[K@KEY@\x1b[m\x1b[K",             # grep --color output
+]
+# Every (key, context) pair, built in one place so the scrub tests use the same set.
+SK_CASES = [ctx.replace("@KEY@", key) for key in SK_KEYS for ctx in SK_CONTEXTS]
 
 
 @pytest.mark.parametrize("secret", MUST_DROP)
@@ -87,6 +155,18 @@ def test_has_credential_catches_material(secret):
 @pytest.mark.parametrize("prose", MUST_KEEP)
 def test_has_credential_spares_prose_and_shape_alikes(prose):
     assert has_credential(prose) is False, f"false positive on: {prose[:60]}…"
+
+
+def test_has_credential_drops_on_telemetrys_aws_secret_pattern():
+    """One object, not two copies: the redactor and the corpus filter cannot drift."""
+    from gaius import telemetry
+    assert any(p is RE_AWS_SECRET_ACCESS_KEY for p in telemetry._REDACT_PATTERNS)
+
+
+@pytest.mark.parametrize("text", SK_CASES)
+def test_sk_key_matches_wherever_a_key_starts(text):
+    assert RE_SECRET_PREFIX.search(text), f"missed sk- key in: {text[:24]!r}…"
+    assert has_credential(text) is True
 
 
 def test_finding_patterns_carry_no_credential_shape():
@@ -227,7 +307,12 @@ def test_archive_session_fails_closed_not_raw(tmp_path, monkeypatch):
     from gaius import retire
 
     secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-    body = json.dumps({"type": "assistant", "text": f"token {secret}"}) + "\n"
+    # A clean record comes first. Since drop-whole (Q1(a), 2026-10-07) a
+    # credential record is tombstoned without ever reaching strip_bloat, so it
+    # takes a clean one to make the strip raise. The credential record stays
+    # in the file, so a raw fallback would still show up as the secret uploaded.
+    body = (json.dumps({"type": "assistant", "text": "clean record, strip runs here"}) + "\n"
+            + json.dumps({"type": "assistant", "text": f"token {secret}"}) + "\n")
     monkeypatch.setattr(retire, "strip_bloat",
                         lambda e: (_ for _ in ()).throw(RuntimeError("boom")))
     result, uploaded = _archive_capture(tmp_path, monkeypatch, body)

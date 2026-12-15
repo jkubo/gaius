@@ -859,6 +859,21 @@ class TestDisplayUid:
         assert staged["mined-f2eaf5ab-214b-41bf"]["reviewed"] is True
         assert staged["mined-f2dad324-89b8-45cc"]["reviewed"] is False
 
+    def test_batch_limit_keeps_whole_priority_summary(self, tmp_path, monkeypatch, capsys):
+        from gaius import _core
+        monkeypatch.setattr(_core, "STAGING_DIR", tmp_path)
+        _core.save_staged({"uuid": "ordinary-1111", "timestamp": "2026-09-20T00:00:00Z",
+                           "reviewed": False,
+                           "sections": {"key_concepts": "ordinary body"}})
+        _core.save_staged({"uuid": "change-2222", "timestamp": "2026-09-21T00:00:00Z",
+                           "reviewed": False, "state_change": True,
+                           "sections": {"key_concepts": "first line\nlast line"}})
+        _core.cmd_batch(["--limit", "1"])
+        out = capsys.readouterr().out
+        assert "showing 1 complete summaries" in out
+        assert "change-2" in out and "last line" in out
+        assert "ordinary body" not in out
+
 
 class TestDriftLive:
     """`gaius drift --live` validates memory claims against live probes.

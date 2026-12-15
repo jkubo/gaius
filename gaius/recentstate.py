@@ -75,7 +75,9 @@ _TRAILING_PTR_RE = re.compile(
     r"(?:→|->)\s*"                                      # arrow
     r"(?:archive\s*\+\s*)?"                                  # optional "archive + "
     + _PTR_TARGET
-    + r"(?:\s*(?:[,+]|and)\s*" + _PTR_TARGET + r")*"         # more targets, sep , + and
+    # more targets, sep , + · and. `·` is the index's own house separator; without it a
+    # backtick-path chain read as pointer-less and was never evictable (Gap 93, 2 of 31).
+    + r"(?:\s*(?:[,+·]|and)\s*" + _PTR_TARGET + r")*"
     r"\s*[.)]*\s*$"                                          # to EOL (allow trailing . or ))
 )
 _ENDS_WITH_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]+\)[.)]*\s*$")
@@ -292,6 +294,71 @@ def _has_pin(text: str) -> bool:
     return PIN_MARK in text or "<!--pin-->" in text
 
 
+# ── Gap 93: a protected bullet may leave only into the archive ───────────────
+# recent-roll is the only path that archives, and it vetoes pins, so every pinned
+# eviction is a hand edit. On 2026-10-24 one was a bare delete (the 09-10 block,
+# four bullets, commit 32805ab) and it passed every byte gate. These helpers are
+# shared by the PreToolUse gate (refuse the write) and `mnemosyne health` (find
+# it in git history when the write went through Bash or was committed at once).
+GATE_FILES = frozenset({"team-standing-gates.md", "team-app-gates.md", "team-feedback-rules.md"})
+_BOLD_HEAD_MIN = 20   # a bold headline shorter than this is too generic to identify a bullet
+
+
+def protected_bullet(line: str, every_bullet: bool = False) -> bool:
+    """A top-level bullet that may not silently disappear: a pinned one anywhere, or
+    ANY bullet in a gate file (the gates are "NOT decayable", pinned or not)."""
+    if not line.startswith(("- ", "* ")):
+        return False
+    return every_bullet or _has_pin(line)
+
+
+def _headline(line: str) -> str:
+    m = _BOLD_SPAN_RE.search(line)
+    return m.group(0) if m and len(m.group(1)) >= _BOLD_HEAD_MIN else ""
+
+
+def _kept(line: str, keep_text: str) -> bool:
+    s = line.strip()
+    if s and s in keep_text:
+        return True
+    head = _headline(s)
+    return bool(head) and head in keep_text
+
+
+def pin_removals(old_text: str, new_text: str, keep_text: str,
+                 every_bullet: bool = False) -> list:
+    """Protected bullets that ``old_text`` -> ``new_text`` drops with no copy in
+    ``keep_text`` (the archive, the other injected files, the post-edit file).
+
+    A removed line whose bold headline reappears on an added line is a rewrite (a
+    compression or a correction) and is paired off first; otherwise its surviving
+    headline would read as "kept" and mask a deletion made in the same edit. Of what
+    is left, only a net loss of N bullets counts, and it is satisfied when at least N
+    of the unpaired removed lines are already kept somewhere (by exact line, or by a
+    distinctive bold headline). Otherwise returns those not kept, in ``old_text``
+    order."""
+    old_p = [l for l in old_text.split("\n") if protected_bullet(l, every_bullet)]
+    new_p = [l for l in new_text.split("\n") if protected_bullet(l, every_bullet)]
+    old_set, new_set = set(old_p), set(new_p)
+    removed = [l for l in old_p if l not in new_set]
+    added = [l for l in new_p if l not in old_set]
+    open_heads = [_headline(l) for l in added]
+    deleted = []
+    for line in removed:
+        head = _headline(line)
+        if head and head in open_heads:
+            open_heads.remove(head)          # a rewrite: consume its new version
+            continue
+        deleted.append(line)
+    net = len(deleted) - len(open_heads)
+    if net <= 0:
+        return []
+    unkept = [l for l in deleted if not _kept(l, keep_text)]
+    if len(deleted) - len(unkept) >= net:
+        return []
+    return unkept
+
+
 def _has_done_marker(text: str) -> bool:
     return bool(_DONE_RE.search(text))
 
@@ -443,47 +510,66 @@ def roll_recent_state(mem_path, archive_dir, max_age_days: int = 7, dry_run: boo
     the guard re-read, letting a test simulate a concurrent append deterministically.
 
     Returns a dict with ``evicted`` (verbatim lines), ``archive_path``,
-    ``section_date`` and ``skipped_concurrent`` (True iff the guard bailed)."""
-    mem_path = Path(mem_path)
+    ``section_date``, ``skipped_concurrent`` (True iff the guard bailed),
+    ``scanned_count`` (bullets inside dated ``## Recent State`` sections) and
+    ``pinned_count`` (how many of those carry ``📌`` / ``<!--pin-->``)."""
+    # resolve(): the documented --memory-file is a FILE symlink into the repo. Its
+    # parent is ~/.claude/, where no home exists, and os.replace onto the link would
+    # swap it for a regular file. Both read and write must target the real file.
+    mem_path = Path(mem_path).resolve()
     archive_dir = Path(archive_dir)
     text = mem_path.read_text(encoding="utf-8")  # re-read at start
     lines = text.splitlines(keepends=True)
     section_date = _section_date([l.rstrip("\n") for l in lines])
 
-    start = None
-    for i, l in enumerate(lines):
-        if _SECTION_HEADER_RE.match(l.rstrip("\n")):
-            start = i
-            break
+    mem_root = mem_path.parent
+    provider = (lambda body: _resolve_home_text(body, mem_root)) if verify_homing else None
+    # Gap 60: same verify_homing flag — if we cannot check homes we cannot
+    # check INDEX either. A missing INDEX.md is N/A (opt-out); an existing
+    # INDEX that does not list the target is a KEEP.
+    index_prov = (
+        (lambda body, root=mem_root: _targets_index_reachable(body, root))
+        if verify_homing else None
+    )
 
-    evicted, kept = [], list(lines)
-    if start is not None and section_date is not None:
-        end = len(lines)
-        for j in range(start + 1, len(lines)):
-            if lines[j].startswith("## "):
-                end = j
-                break
-        out = lines[: start + 1]
-        mem_root = mem_path.parent
-        provider = (lambda body: _resolve_home_text(body, mem_root)) if verify_homing else None
-        # Gap 60: same verify_homing flag — if we cannot check homes we cannot
-        # check INDEX either. A missing INDEX.md is N/A (opt-out); an existing
-        # INDEX that does not list the target is a KEEP.
-        index_prov = (
-            (lambda body, root=mem_root: _targets_index_reachable(body, root))
-            if verify_homing else None
+    # Gap 66 (2026-08-24, mnemos #259): scan EVERY ``## Recent State (date)``
+    # section, not just the newest. The previous scan took the first header and
+    # ``break``-ed, so with 7 live sections it could only ever see 1 of 14 bullets
+    # and reported "nothing to evict" no matter what — which is why the roll kept
+    # being written off as a disproven byte lever (Gaps 32/60) when the gate itself
+    # was fine. Scope was left age-shaped by the #123 redesign that replaced the age
+    # gate with homing. ⚠️ ``archive_path`` still keys on the FILE-level
+    # ``section_date`` (newest), so a cross-month eviction files under the newest
+    # month; append is verbatim, so this is a filing nit, not data loss.
+    evicted, out = [], []
+    cur_date = None            # date of the Recent State section we are inside, else None
+    scanned_count = 0
+    pinned_count = 0
+    for raw in lines:
+        body = raw.rstrip("\n")
+        m = _SECTION_HEADER_RE.match(body)
+        if m:
+            cur_date = _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            out.append(raw)
+            continue
+        if body.startswith("## "):
+            cur_date = None
+        is_section_bullet = (
+            cur_date is not None and body.lstrip().startswith(("-", "*"))
         )
-        for j in range(start + 1, end):
-            raw = lines[j]
-            body = raw.rstrip("\n")
-            if body.lstrip().startswith(("-", "*")) and should_evict(
-                    body, section_date, max_age_days, home_text_provider=provider,
-                    ignore_pins=ignore_pins, index_reach_provider=index_prov):
-                evicted.append(raw if raw.endswith("\n") else raw + "\n")
-            else:
-                out.append(raw)
-        out.extend(lines[end:])
-        kept = out
+        if is_section_bullet:
+            scanned_count += 1
+            if _has_pin(body):
+                pinned_count += 1
+        if (is_section_bullet
+                and should_evict(body, cur_date, max_age_days,
+                                 home_text_provider=provider,
+                                 ignore_pins=ignore_pins,
+                                 index_reach_provider=index_prov)):
+            evicted.append(raw if raw.endswith("\n") else raw + "\n")
+        else:
+            out.append(raw)
+    kept = out
 
     if section_date is not None:
         archive_path = archive_dir / f"recent-state-{section_date:%Y-%m}.md"
@@ -508,7 +594,8 @@ def roll_recent_state(mem_path, archive_dir, max_age_days: int = 7, dry_run: boo
             _atomic_write(mem_path, "".join(kept))
 
     return {"evicted": evicted, "archive_path": archive_path,
-            "section_date": section_date, "skipped_concurrent": skipped_concurrent}
+            "section_date": section_date, "skipped_concurrent": skipped_concurrent,
+            "scanned_count": scanned_count, "pinned_count": pinned_count}
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -532,7 +619,7 @@ def cmd_recent_roll(args):
     parsed = parser.parse_args(args)
 
     if parsed.memory_file:
-        mem_path = Path(parsed.memory_file).expanduser()
+        mem_path = Path(parsed.memory_file).expanduser().resolve()  # default archive beside the REAL file
     elif MEMORY_DIR is not None:
         mem_path = Path(MEMORY_DIR) / "MEMORY.md"
     else:
@@ -560,8 +647,15 @@ def cmd_recent_roll(args):
     if not evicted:
         pin_note = (" (📌 veto still on; pass --ignore-pins to override)"
                     if not parsed.ignore_pins else "")
-        print("[recent-roll] nothing to evict — no homed, pointered bullet "
-              f"survived the gate{pin_note}.")
+        scanned = result["scanned_count"]
+        pinned = result["pinned_count"]
+        if scanned == 0:
+            # genuinely nothing scanned: no dated ## Recent State section matched
+            print("[recent-roll] nothing to evict — no homed, pointered bullet "
+                  f"survived the gate{pin_note}.")
+        else:
+            print(f"[recent-roll] nothing to evict — scanned {scanned} bullet(s), "
+                  f"{pinned} pinned{pin_note}.")
         return 0
     verb = "would evict" if parsed.dry_run else "evicted"
     print(f"[recent-roll] {verb} {len(evicted)} bullet(s) -> {result['archive_path']}")

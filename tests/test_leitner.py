@@ -18,6 +18,17 @@ from gaius.leitner import (
 )
 
 
+def test_qid_hashes_utf16_units_like_the_page():
+    # Expected values are the page's own qid() (JS charCodeAt), computed with
+    # anthropic-application/prep-sync/qid.mjs, which test-qid.mjs pins to the
+    # page. A code-point hash gives 5tlle1 / s3rz6o / 10k90u9 here: a card with
+    # an astral character would get a key the page never computes.
+    assert qid("emoji \U0001F600 in a question") == "1pmmib8"
+    assert qid("\U0001D538\U0001D540 math letters") == "citzhc"
+    assert qid("mixed \u65e5\u672c\u8a9e and \U0001F9EA lab") == "1yq3dj3"
+    assert qid("Gaius embeds with `all-MiniLM-L6-v2` at 384 dimensions.") == "1ebr7gh"
+
+
 def test_qid_matches_js_djb2_base36():
     # Independent implementation of the JS loop for a known string.
     text = "Gaius embeds with `all-MiniLM-L6-v2` at 384 dimensions."

@@ -1,8 +1,67 @@
 # Changelog
 
-All notable changes to gaius (`gaius-memory` on PyPI) are documented here.
-Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
-versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Gaius ships under the distribution name `gaius-memory`. This log follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 0.3.0
+
+See [0.3 release notes](docs/release-0.3.0.md) for upgrade, verification and rollback steps.
+
+### Added
+
+- [`gaius search`](docs/search.md) opens the facts database read-only.
+  CLI and MCP searches now share a result limit across direct and graph
+  matches. Try BM25, reciprocal rank fusion, diversity or score explanations
+  independently of automatic context.
+- [`gaius explain`](docs/retrieval.md) shows retained injection decisions,
+  including rank factors, evidence, exclusions and linked hook output.
+  `gaius doctor` reports observed hook deliveries and corpus timing.
+- [`gaius-hook`](docs/inject.md#automatic-injection-via-hooks) supports
+  Codex and Claude Code startup and prompt events. The Claude plugin
+  keeps per-prompt retrieval opt-in.
+- [`gaius rankd`](docs/retrieval.md#optional-warm-ranking) optionally
+  keeps a screened snapshot in RAM for repeated ranking on POSIX hosts.
+  Direct ranking remains available when the worker is absent or stale.
+- [`gaius monitor`](docs/monitor.md) checks retrieval and delivery, runs
+  a synthetic search check and reports code growth. `--record` retains
+  up to 35 days of hourly local samples. The [health guide](docs/health-signals.md)
+  documents thresholds and the use of disjoint windows for sustained alerts.
+- [`gaius domains`](docs/domain-advice.md) suggests topics to split or
+  reroute and highlights uneven representation in emitted prompt context.
+  It leaves the corpus and routing unchanged.
+
+### Changed
+
+- [Evidence labels](docs/review-lifecycle.md) separate repeated observations,
+  session, agent and model diversity, conflicts, human review and dated
+  verification. `gaius confirm --checked` records an independent check.
+  Repeating a claim alone no longer renews its freshness.
+- [Injection](docs/inject.md) accepts `--task-stdin`, shares query embedding
+  work and skips unnecessary corpus scans. `--fact-policy` filters mined
+  history by evidence. `--corpus-limit 0` leaves the other context channels
+  available for [controlled comparisons](docs/inject.md#compare-context-policies).
+- The README links to an [isolated walkthrough](docs/getting-started.md#try-a-synthetic-session)
+  in place of benchmark instructions that depended on unpublished files.
+
+### Security and privacy
+
+- Gaius screens accepted task input before truncation or embedding and
+  checks complete candidate facts before returning excerpts. The new prompt adapter uses
+  stdin and suppresses the task in the injection header.
+- New traces omit prompt and fact text. Local IDs and hashes can still link
+  records. `GAIUS_TRACE=0` disables new explanations while other telemetry
+  continues. Keep session-derived data and backups private.
+- New default facts databases use private file permissions. Local telemetry
+  writers check ownership and tighten permissions on existing database files.
+
+### Upgrading
+
+Follow the [upgrade checklist](docs/getting-started.md#upgrade-from-02).
+Back up existing data before schema updates. Install the compatible CLI
+before enabling prompt hooks and restart persistent workers after upgrading.
+The bundled hooks provide advisory context. Action blocking requires
+[separate enforcement](docs/hard-gates.md).
 
 ## [0.2.0] - 2026-08-25
 
@@ -143,5 +202,7 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Initial PyPI release: `gaius` CLI, MCP server (`gaius-mcp`), and Claude Code
   plugin.
 
-[0.1.1]: https://github.com/jkubo/gaius/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/jkubo/gaius/releases/tag/v0.1.0
+[0.2.0]: https://github.com/jkubo/gaius/releases/tag/v0.2.0
+[0.1.2]: https://pypi.org/project/gaius-memory/0.1.2/
+[0.1.1]: https://pypi.org/project/gaius-memory/0.1.1/
+[0.1.0]: https://pypi.org/project/gaius-memory/0.1.0/

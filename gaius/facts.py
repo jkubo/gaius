@@ -30,15 +30,16 @@ import gaius._core as _core
 # imports from gaius._core (shared hub) — circular-by-design, see ARCHITECTURE.md
 from gaius._core import HAS_SQLITE_VEC, agent_to_principal
 from gaius.embed import _embed_text, _chunk_text, _EMBED_DIM
+from gaius.evidence import session_identity, verification_status
 
 # ── v2: SQLite facts index ────────────────────────────────────────────────────
 
 def _dedup_live_fact_keys(conn: sqlite3.Connection) -> int:
     """One-time merge of live rows sharing a fact_key (cross-domain + race dupes).
 
-    Keeps the oldest row, sums confirmation counts, unions the provenance
-    arrays, tombstones the rest, and drops their embeddings. Idempotent.
-    Returns the number of rows tombstoned."""
+    Preserve the strongest verdict on the original row. Rejections always
+    take precedence. Merge matching provenance, tombstone duplicates for
+    audit, and drop their embeddings. Return the number of rows tombstoned."""
     now = datetime.now(timezone.utc).isoformat()
     groups = conn.execute(
         "SELECT fact_key FROM facts WHERE tombstoned_at IS NULL "
@@ -50,29 +51,47 @@ def _dedup_live_fact_keys(conn: sqlite3.Connection) -> int:
             "SELECT * FROM facts WHERE fact_key = ? AND tombstoned_at IS NULL ORDER BY id",
             (g["fact_key"],)
         ).fetchall()
-        keeper, losers = rows[0], rows[1:]
-        total_conf = sum(r["confirmation_count"] or 1 for r in rows)
-        last_seen = max((r["last_seen"] or "") for r in rows)
+        def priority(r):
+            return (
+                r["review_state"] == "rejected" or r["outcome"] == "rejected",
+                r["confidence_source"] == "human",
+                verification_status(r) in ("passed", "human-checked"),
+                bool(r["conflict_with"]) or r["review_state"] == "pending",
+            )
+
+        # Preserve the original ID and metadata of a human-reviewed row.
+        # Ties keep the oldest. Never transfer support from different text.
+        keeper = max(rows, key=priority)
+        losers = [r for r in rows if r["id"] != keeper["id"]]
+        same = [r for r in rows if r["fact_text"] == keeper["fact_text"]]
+        last_seen = max((r["last_seen"] or "") for r in same) or None
+        first_seen = min((r["first_seen"] for r in same if r["first_seen"]), default=None)
 
         def _union(col):
             out = []
-            for r in rows:
+            for r in same:
                 try:
-                    for v in json.loads(r[col] or "[]"):
-                        if v not in out:
+                    values = json.loads(r[col] or "[]")
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if isinstance(values, list):
+                    for v in values:
+                        if isinstance(v, str) and v not in out:
                             out.append(v)
-                except (TypeError, ValueError):
-                    pass
             return json.dumps(out)
 
+        sessions = _union("sessions")
+        total_conf = max(1, len({session_identity(s) for s in json.loads(sessions)} - {None}))
         conn.execute(
-            "UPDATE facts SET confirmation_count=?, last_seen=?, agents=?, "
+            "UPDATE facts SET confirmation_count=?, first_seen=?, last_seen=?, agents=?, "
             "sessions=?, model_families=?, principals=?, model_versions=? WHERE id=?",
-            (total_conf, last_seen, _union("agents"), _union("sessions"),
+            (total_conf, first_seen, last_seen, _union("agents"), sessions,
              _union("model_families"), _union("principals"), _union("model_versions"),
              keeper["id"]))
         for r in losers:
-            conn.execute("UPDATE facts SET tombstoned_at=? WHERE id=?", (now, r["id"]))
+            conn.execute(
+                "UPDATE facts SET tombstoned_at=?, tombstone_reason=? WHERE id=?",
+                (now, f"duplicate fact_key retained as id={keeper['id']}", r["id"]))
             try:
                 conn.execute("DELETE FROM fact_embeddings WHERE fact_id=?", (r["id"],))
             except sqlite3.Error:
@@ -82,28 +101,52 @@ def _dedup_live_fact_keys(conn: sqlite3.Connection) -> int:
     return merged
 
 
-def init_db(db_path: Path = None) -> sqlite3.Connection:
-    """Create or open the facts database. Returns open connection."""
+# Validate precisely the columns used by the projection and its WHERE clause.
+RETRIEVAL_COLUMNS = (
+    "id", "domain", "fact_key", "fact_text", "first_seen", "last_seen", "score", "provenance",
+    "fact_type", "review_state", "is_inference", "parent_count", "last_verified_at",
+    "last_verification_result", "human_reviewed_at", "confidence_source", "conflict_with",
+    "outcome", "confirmation_count", "sessions", "agents", "model_families", "tombstoned_at",
+)
+
+
+def init_db(db_path: Path = None, *, retrieval: bool = False) -> sqlite3.Connection:
+    """Open the facts store. Prompt readers avoid writer locks on migrated DBs."""
     if db_path is None:
         db_path = _core.DB_PATH
     # Test isolation guard: if running under pytest, refuse to open the real DB
     if "PYTEST_CURRENT_TEST" in os.environ and str(db_path) == str(Path.home() / ".gaius" / "facts.db"):
         raise RuntimeError(f"Test attempted to open live DB at {db_path}. Use a tmp_path fixture.")
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    # WAL mode: survives concurrent readers and is more resilient to crashes
-    # than the default rollback journal. Critical because multiple writers
-    # (session-stop hook, nightly sync, K8s CronJob) touch this file.
-    conn.execute("PRAGMA journal_mode=WAL")
-    # Wait out concurrent writers instead of failing with 'database is locked'
-    # (stop hook vs nightly ~03:00 overlap produced race duplicates on 05-18).
-    conn.execute("PRAGMA busy_timeout=15000")
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if db_path == Path.home() / ".gaius" / "facts.db" and not db_path.exists():
+        # Ensure SQLite and its journal inherit private permissions on first use.
+        try:
+            db_path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass  # Another process initialized the file first.
+    conn = sqlite3.connect(str(db_path), timeout=0.1 if retrieval else 5.0)
     # Load sqlite-vec extension if available
     if HAS_SQLITE_VEC:
         conn.enable_load_extension(True)
         sqlite_vec.load(conn)
         conn.enable_load_extension(False)
     conn.row_factory = sqlite3.Row
+
+    if retrieval:
+        # init_db normally executes DDL and an UPDATE even when nothing has
+        # changed. On a busy WAL database that turns every read into a writer.
+        # Check the features retrieval needs and migrate new/old DBs only.
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(facts)")}
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if (columns.issuperset(RETRIEVAL_COLUMNS) and "reopen_at" in columns
+                and "memory_file_embeddings" in tables
+                and (not HAS_SQLITE_VEC or "fact_embeddings" in tables)):
+            return conn
+    # WAL mode: survives concurrent readers and is more resilient to crashes.
+    conn.execute("PRAGMA journal_mode=WAL")
+    if not retrieval:
+        # Batch writers should wait out concurrent stop hooks and nightly sync.
+        conn.execute("PRAGMA busy_timeout=15000")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS facts (
             id                  INTEGER PRIMARY KEY,
@@ -163,6 +206,7 @@ def init_db(db_path: Path = None) -> sqlite3.Connection:
             source_session  TEXT,
             source_agent    TEXT,
             source_fact_id  INTEGER,
+            source          TEXT,
             extracted_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
             FOREIGN KEY (subject) REFERENCES entities(id),
             FOREIGN KEY (object) REFERENCES entities(id)
@@ -187,6 +231,10 @@ def init_db(db_path: Path = None) -> sqlite3.Connection:
         "ALTER TABLE facts ADD COLUMN fact_type TEXT DEFAULT 'operational'",
         "ALTER TABLE facts ADD COLUMN verification_expected TEXT",
         "ALTER TABLE facts ADD COLUMN verification_type TEXT DEFAULT 'contains'",
+        # Existing rows have no dated human endorsement. Deliberately leave
+        # this NULL rather than backdating an endorsement from a sighting.
+        "ALTER TABLE facts ADD COLUMN human_reviewed_at TEXT",
+        "ALTER TABLE facts ADD COLUMN training_excluded INTEGER DEFAULT 0",
         "ALTER TABLE facts ADD COLUMN last_verified_at TEXT",
         "ALTER TABLE facts ADD COLUMN last_verification_result TEXT",
         "ALTER TABLE facts ADD COLUMN tombstoned_at TEXT",
@@ -214,6 +262,8 @@ def init_db(db_path: Path = None) -> sqlite3.Connection:
         # aggregation counter; kg_indexed_at = incremental-index watermark
         "ALTER TABLE triples ADD COLUMN weight INTEGER DEFAULT 1",
         "ALTER TABLE facts ADD COLUMN kg_indexed_at TEXT",
+        # Opt-in LLM relation extractor provenance (NULL = regex / co-occurrence)
+        "ALTER TABLE triples ADD COLUMN source TEXT",
 
         # Leitner boxes for `gaius quiz` (v0.2). Weighted-draw scheduler lives
         # in gaius.leitner; these columns are the per-fact progress record.
@@ -221,11 +271,42 @@ def init_db(db_path: Path = None) -> sqlite3.Connection:
         "ALTER TABLE facts ADD COLUMN leitner_seen INTEGER DEFAULT 0",
         "ALTER TABLE facts ADD COLUMN leitner_correct INTEGER DEFAULT 0",
         "ALTER TABLE facts ADD COLUMN leitner_wrong INTEGER DEFAULT 0",
+
+        # Inference provenance (2026-08-25). is_inference marks a fact the agent
+        # DERIVED rather than OBSERVED; parent_count is how many facts it was
+        # derived from (0 when unknown).
+        #
+        # HOTL, not HITL. This is deliberately NOT the supermemory design, which
+        # suppresses an inferred memory in search until a human approves it —
+        # under that rule an unreviewed guess is frozen at half weight forever,
+        # which contradicts gaius's contract that facts inject by default and are
+        # corrected by exception. Here an inferred fact injects at full weight and
+        # instead (a) decays on the shorter gaius.scoring.INFERENCE_HALF_LIFE
+        # clock, so silence ages it out rather than parking it, and (b) is drawn
+        # sooner by `gaius quiz` via gaius.scoring.inference_urgency, so the human
+        # sees it earlier without ever being required to.
+        "ALTER TABLE facts ADD COLUMN is_inference INTEGER DEFAULT 0",
+        "ALTER TABLE facts ADD COLUMN parent_count INTEGER DEFAULT 0",
+
+        # Defer reopen date (2026-08-26). conflict_with is a fact-ID FK;
+        # stuffing an ISO date into it destroyed contradiction links.
+        "ALTER TABLE facts ADD COLUMN reopen_at TEXT",
     ]:
         try:
             conn.execute(_migration)
         except sqlite3.OperationalError:
             pass  # column already exists
+
+    # Backfill: old cmd_defer stored the reopen ISO date in conflict_with.
+    # Copy it to reopen_at and NULL the FK so contradiction links read clean.
+    # GLOB keeps a real fact-id (digits) from being treated as a date if this
+    # runs after the new cmd_defer; COALESCE keeps an already-copied reopen_at.
+    conn.execute(
+        "UPDATE facts SET reopen_at = COALESCE(reopen_at, conflict_with), "
+        "conflict_with = NULL "
+        "WHERE review_state = 'deferred' AND conflict_with IS NOT NULL "
+        "AND conflict_with GLOB '????-??-??*'"
+    )
 
     # Index for fast review queue queries
     try:
@@ -306,10 +387,11 @@ def _find_semantic_duplicate(conn: sqlite3.Connection, domain: str, fact_text: s
     # never auto-dedup when the incoming fact would be chunked.
     if len(_chunk_text(fact_text)) > 1:
         return None
-    embedding = _embed_text(fact_text)
-    if embedding is None:
-        return None
     try:
+        # A missing offline model must still allow lexical-only recording.
+        embedding = _embed_text(fact_text)
+        if embedding is None:
+            return None
         # Query vec0 for nearest neighbors, join with facts table.
         # Global (no domain filter): exact-key dedup is global now, so semantic
         # dedup must be too — a cross-domain near-duplicate is a corroboration,
@@ -324,6 +406,8 @@ def _find_semantic_duplicate(conn: sqlite3.Connection, domain: str, fact_text: s
             WHERE fe.embedding MATCH ?
               AND k = 10
               AND f.tombstoned_at IS NULL
+              AND COALESCE(f.outcome, '') != 'rejected'
+              AND COALESCE(f.review_state, '') != 'rejected'
         """, (vec_blob,)).fetchall()
         for row in rows:
             # sqlite-vec returns L2 distance; convert to cosine similarity
@@ -335,14 +419,14 @@ def _find_semantic_duplicate(conn: sqlite3.Connection, domain: str, fact_text: s
                 # long multi-chunk fact is not a whole-fact duplicate (false-merge guard).
                 n_chunks = conn.execute(
                     "SELECT COUNT(*) FROM fact_embeddings WHERE fact_id = ?", (row["id"],)).fetchone()[0]
-                if n_chunks == 1:
+                if n_chunks == 1 and _compatible_claims(row["fact_text"], fact_text):
                     return dict(row)
     except Exception as e:
         # A broken vec0 extension or dimension mismatch silently disabling
         # dedup was invisible for weeks — make it loud once per process.
         global _SEM_DEDUP_WARNED
         if not _SEM_DEDUP_WARNED:
-            print(f"Warning: semantic dedup unavailable ({e})", file=sys.stderr)
+            print(f"Warning: semantic dedup unavailable ({type(e).__name__})", file=sys.stderr)
             _SEM_DEDUP_WARNED = True
     return None
 
@@ -372,9 +456,9 @@ def _store_embedding(conn: sqlite3.Connection, fact_id: int, fact_text: str):
 # ── Confidence Scoring + Human Review Loop ───────────────────────────────────
 
 _HEDGE_PATTERNS = [
-    r'\bappears? to\b', r'\bmight be\b', r'\bI think\b', r'\bI assumed?\b',
+    r'\bappears? to\b', r'\bmight be\b', r'\bi think\b', r'\bi assumed?\b',
     r'\bprobably\b', r'\bseems? to\b', r'\bnot sure\b', r'\bmaybe\b',
-    r'\bI believe\b', r'\bcould be\b',
+    r'\bi believe\b', r'\bcould be\b',
 ]
 
 _OBSERVED_PATTERNS = [
@@ -412,6 +496,40 @@ def _score_confidence(text: str, domain: str) -> tuple:
     return 0.50, 'inferred'
 
 
+# The audit-uncertainty protocol already asks agents to stamp an inferred
+# conclusion "[UNVERIFIED: inferred from X — reviewer to validate]". That was
+# a PROSE convention: it only held when the agent remembered to type it, and
+# nothing downstream could act on it. Detecting it here promotes the convention
+# to a column the ranker and the quiz scheduler can actually read.
+_INFERENCE_MARKER = re.compile(r'\[\s*UNVERIFIED\b', re.IGNORECASE)
+
+
+def _score_inference(text: str) -> int:
+    """Return 1 if this fact reads as DERIVED rather than OBSERVED, else 0.
+
+    Two independent producers, in precedence order:
+      1. An explicit `[UNVERIFIED: ...]` stamp — the audit-uncertainty protocol's
+         own marker. Always wins: an agent that flagged its own uncertainty is
+         telling us directly, and that beats any heuristic read of the prose.
+      2. Otherwise, hedged language (2+ hedges, the same bar `_score_confidence`
+         uses to drop to 0.25) with NO live-observation evidence in the text.
+
+    Live evidence beats hedging: text carrying `kubectl get` output or a shell
+    transcript is an observation someone hedged the wording of, not a guess.
+
+    Deliberately conservative. A false 0 leaves today's behaviour exactly as it
+    was; a false 1 shortens a real fact's decay clock and pulls it into the quiz
+    early. Under-flagging is the cheaper error, so the bar is 2 hedges, not 1.
+    """
+    if _INFERENCE_MARKER.search(text):
+        return 1
+    if any(re.search(p, text) for p in _OBSERVED_PATTERNS):
+        return 0
+    text_lower = text.lower()
+    hedge_count = sum(1 for p in _HEDGE_PATTERNS if re.search(p, text_lower))
+    return 1 if hedge_count >= 2 else 0
+
+
 _CONTRADICTION_STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
     'of', 'with', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
@@ -426,8 +544,21 @@ _CONTRADICTION_STOP_WORDS = {
 _OPERATIONAL_NEGATION = {
     'removed', 'disabled', 'replaced', 'migrated', 'deprecated',
     'deleted', 'uninstalled', 'reverted', 'rolled-back', 'decommissioned',
-    'retired', 'offline', 'broken', 'failed',
+    'retired', 'offline', 'broken', 'failed', 'not', 'never',
 }
+
+
+def _compatible_claims(left, right):
+    """Keep apparent state and quantity changes out of semantic merges.
+
+    Similar embeddings can encode opposite advice or a different version,
+    port or date. Retain separate rows for review in those cases.
+    """
+    def signals(text):
+        tokens = set(re.findall(r"[\w-]+", text.lower()))
+        return tokens & _OPERATIONAL_NEGATION, re.findall(r"\d+", text)
+
+    return signals(left) == signals(right)
 
 
 def _check_contradiction(new_fact: str, domain: str, conn) -> int | None:
@@ -440,7 +571,8 @@ def _check_contradiction(new_fact: str, domain: str, conn) -> int | None:
     Replace with embedding similarity when sqlite-vec is available.
     """
     existing = conn.execute(
-        "SELECT id, fact_text FROM facts WHERE domain = ? AND review_state != 'rejected'",
+        "SELECT id, fact_text FROM facts WHERE domain = ? AND tombstoned_at IS NULL "
+        "AND COALESCE(outcome, '') != 'rejected' AND COALESCE(review_state, '') != 'rejected'",
         (domain,)
     ).fetchall()
 
@@ -468,8 +600,9 @@ def _check_contradiction(new_fact: str, domain: str, conn) -> int | None:
 def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text: str,
                 agent: str, session_uuid: str, provenance: str, score: float = 0.5,
                 outcome: str = None, model_family: str = 'claude',
-                model_version: str = '', source: str = 'human', verification_cmd: str = '', fact_type: str = 'operational', injection_weight: float = 1.0):
-    """Insert new fact or increment confirmation_count for existing fact_key.
+                model_version: str = '', source: str = 'human', verification_cmd: str = '', fact_type: str = 'operational', injection_weight: float = 1.0,
+                is_inference: int | None = None, parent_count: int = 0):
+    """Insert a new fact or record one sighting per distinct session.
 
     Dedup is GLOBAL on fact_key (fact_key ↔ fact_text is 1:1): a re-extraction
     in a different domain corroborates the existing row instead of creating a
@@ -486,15 +619,33 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
                       "principals, model_versions, verification_cmd FROM facts ")
 
     def _corroborate(existing_row):
-        agents = json.loads(existing_row["agents"] or "[]")
-        sessions = json.loads(existing_row["sessions"] or "[]")
-        model_families = json.loads(existing_row["model_families"] or '["claude"]')
-        principals = json.loads(existing_row["principals"] or "[]")
-        model_versions = json.loads(existing_row["model_versions"] or "[]")
+        session_id = session_identity(session_uuid)
+        if not session_id:
+            return
+        # Two importers can race after reading the same old arrays. Reload
+        # under SQLite's writer lock, then keep replay of a session idempotent.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_row = conn.execute(
+                _EXISTING_COLS + "WHERE id = ? AND tombstoned_at IS NULL",
+                (existing_row["id"],)
+            ).fetchone()
+        if not existing_row:
+            return
+        try:
+            arrays = [json.loads(existing_row[k] or "[]") for k in
+                      ("sessions", "agents", "model_families", "principals", "model_versions")]
+        except (ValueError, TypeError, RecursionError):
+            return  # never overwrite corrupt historical provenance
+        if any(not isinstance(v, list) for v in arrays):
+            return
+        sessions, agents, model_families, principals, model_versions = arrays
+        seen = {session_identity(s) for s in sessions} - {None}
+        if session_id in seen:
+            return
         if agent not in agents:
             agents.append(agent)
-        if session_uuid not in sessions:
-            sessions.append(session_uuid)
+        sessions.append(session_uuid)
         if model_family not in model_families:
             model_families.append(model_family)
         if principal not in principals:
@@ -504,7 +655,7 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
         conn.execute("""
             UPDATE facts SET
                 last_seen = ?,
-                confirmation_count = confirmation_count + 1,
+                confirmation_count = confirmation_count + ?,
                 agents = ?,
                 sessions = ?,
                 model_families = ?,
@@ -512,7 +663,7 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
                 model_version = ?,
                 model_versions = ?
             WHERE id = ?
-        """, (now, json.dumps(agents), json.dumps(sessions),
+        """, (now, int(bool(seen)), json.dumps(agents), json.dumps(sessions),
               json.dumps(model_families), json.dumps(principals),
               model_version, json.dumps(model_versions), existing_row["id"]))
 
@@ -544,14 +695,21 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
                 confidence = min(confidence, 0.30)
                 conf_source = 'contradiction'
 
+        # An explicit is_inference= from the caller wins (a derive pass knows what
+        # it built); None means "decide from the text". Note this does NOT feed
+        # review_state — an inferred fact is not parked for approval, it just runs
+        # a faster decay clock and a hotter quiz draw. See the migration comment.
+        _inf = _score_inference(fact_text) if is_inference is None else int(bool(is_inference))
+
         cur = conn.execute("""
             INSERT INTO facts (domain, fact_key, fact_text, first_seen, last_seen,
                                agents, sessions, provenance, score, outcome,
                                model_family, model_families,
                                source_agent, principals,
                                model_version, model_versions, source, verification_cmd, fact_type, injection_weight,
-                               confidence, confidence_source, review_state, conflict_with)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               confidence, confidence_source, review_state, conflict_with,
+                               is_inference, parent_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(fact_key) WHERE tombstoned_at IS NULL DO NOTHING
         """, (domain, fact_key, fact_text, now, now,
               json.dumps([agent]), json.dumps([session_uuid]),
@@ -559,7 +717,8 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
               model_family, json.dumps([model_family]),
               principal, json.dumps([principal]),
               model_version, json.dumps([mv_tag]), source, verification_cmd, fact_type, injection_weight,
-              confidence, conf_source, review_state, str(conflict_id) if conflict_id else None))
+              confidence, conf_source, review_state, str(conflict_id) if conflict_id else None,
+              _inf, max(0, int(parent_count or 0))))
         if cur.rowcount == 0:
             # Lost the check-then-insert race — a concurrent writer inserted
             # this fact_key between our SELECT and INSERT. Corroborate theirs.
@@ -594,8 +753,13 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
             # Flag the conflicting existing fact now that we have our new_id
             if conflict_id is not None:
                 conn.execute(
+                    # A heuristic conflict may flag a human endorsement for
+                    # review. It cannot erase who made it.
                     "UPDATE facts SET review_state='pending', confidence=0.30, "
-                    "confidence_source='contradiction', conflict_with=? WHERE id=?",
+                    "confidence_source=CASE WHEN confidence_source='human' THEN 'human' "
+                    "ELSE 'contradiction' END, conflict_with=? WHERE id=? "
+                    "AND tombstoned_at IS NULL AND COALESCE(outcome, '') != 'rejected' "
+                    "AND COALESCE(review_state, '') != 'rejected'",
                     (str(new_id), conflict_id)
                 )
     conn.commit()

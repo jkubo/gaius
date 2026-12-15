@@ -1,161 +1,342 @@
-# inject — context injection
+# Selecting context with Gaius
 
-`gaius inject` selects the slice of your accumulated memory that is relevant to the
-task at hand and prints it as session context: skills, curated memory files, session
-handoffs, SOPs, and ranked corpus facts, all within a token budget. It is the read
-path of the whole system — everything `retire` extracts and `index` organizes exists
-so that `inject` can surface the right 2,000 tokens at the right moment instead of
-dumping the archive.
+`gaius inject` prints context for one task. Try it in a terminal to see
+what an [automatic hook](#automatic-injection-via-hooks) might send to
+an agent. The hook can shorten that output. Use
+[search](search.md) for an interactive lookup.
 
-```bash
-gaius inject --task "fix storage split-brain on node-01"
+```sh
+printf '%s' 'investigate queue retries' | gaius inject --task-stdin --budget 1200
+gaius explain
+gaius inject --task "investigate queue retries" --fact-policy uncontested --corpus-limit 3
 gaius inject --budget 2000 --skills-budget 1500
-gaius inject --task "tune the ingest pipeline" --domain storage --landscape storage
 ```
 
----
+The first command sends the task over standard input and leaves it out
+of the output header. A literal typed into a shell can still enter shell
+history. The `--task` form also exposes the text in process arguments
+and may print its first 60 characters. Keep sensitive text out of both.
 
 ## Flags
 
 | Flag | Default | Meaning |
-|------|---------|---------|
-| `--budget N` | 2000 | Max tokens of corpus + memory + SOP content. Optional. |
-| `--skills-budget N` | 0 | Additional tokens reserved for skill files (0 = no skills; `gate: always` skills inject regardless, outside any budget). |
-| `--skills-context "..."` | — | Keywords/file paths to score skills against (e.g. `"manifests/storage rocm"`). |
-| `--task "..."` | — | Task description. Drives BM25 + semantic ranking, handoff matching, and memory-file selection. Without it you get importance-ranked facts only. |
-| `--domain NAME` | — | Restrict corpus facts to one domain. |
-| `--landscape NAME` | — | Prepend a live-state block for that domain (see below). |
-| `--sop NAME` / `--scopes scope:a,scope:b` | — | Inject named SOPs, or SOPs matched from scope labels. |
-| `--source corpus\|sop` | corpus | `sop` prints matched SOPs and exits. |
-| `--no-semantic` | off | Disable embedding scoring; keyword ranking only. |
-| `--no-always-skills` | off | Skip `gate: always` skills (use in per-prompt hooks where session start already injected them). |
-| `--format claude\|gemini\|plain` | claude | Accepted for forward compatibility; output is currently identical across formats. |
-
-The two budgets are separate pools: `--budget` covers facts, memory files, and SOPs;
-`--skills-budget` covers skill files. A matching session handoff is exempt from the
-corpus budget (it is the highest-priority context) but capped at 3,000 tokens.
+|---|---|---|
+| `--budget N` | 2000 | Estimated token budget for context. See exceptions below. |
+| `--skills-budget N` | 0 | Additional budget for scored skills and dependencies. |
+| `--skills-context` | — | Keywords or file paths for scoring skills. |
+| `--task` | — | Text for corpus, handoff and memory selection. Without a task the fact ranker starts with TF-IDF alone. |
+| `--task-stdin` | off | Read a task from stdin. Mutually exclusive with `--task`. Empty input emits nothing. |
+| `--task-skill` | — | Expand a known skill name with its description and trigger when no task was supplied. An unknown skill yields no context. |
+| `--corpus-limit N` | 8 | Allow zero through eight mined facts. Other channels remain enabled. |
+| `--fact-policy` | standard | Choose `standard`, `uncontested` or `checked`. See [evidence policies](retrieval.md#evidence-policies). |
+| `--no-rank-cache` | off | Bypass the optional [rank worker](retrieval.md#optional-warm-ranking). |
+| `--domain` | — | Restrict corpus facts to one domain. A small domain may trigger bootstrap ranking. |
+| `--landscape` | — | Run or reuse [shell probes](#live-state-probes) for a trusted domain. |
+| `--sop` or `--scopes` | — | Select one named procedure or match comma-separated scope labels. |
+| `--source sop` | corpus | Print selected procedures and exit before corpus ranking. |
+| `--no-semantic` | off | Skip embedding scoring for this request. |
+| `--no-always-skills` | off | Skip unconditional startup skills, as the prompt hook does. |
+| `--session-dedup` | off | Supply a session ID to suppress recently shown notes and facts across invocations. |
+| `--format` | claude | Accepts `claude`, `gemini` and `plain`. The hook adapter wraps the CLI text in JSON. |
 
 ## What gets injected, in order
 
-1. **`gate: always` skills** — unconditional, outside all budgets.
-2. **Landscape block** (`--landscape`) — live state, prepended.
-3. **Skills** — scored against `--domain` + `--skills-context` terms; densest
-   (score-per-token) first, then each skill's declared `also_load` dependencies.
-4. **Memory files** — feedback > domain > project > user > reference, scored against
-   `--task`. Feedback hard-gate rules are count-cap exempt; domain files are truncated
-   to their head. Feedback-family files cap at 40% of budget, domain files at 65%.
-5. **Session handoff** — the most recent handoff (< 48h old) whose skill name matches
-   the task text.
-6. **SOPs** — explicit (`--sop`) or scope-matched.
-7. **Corpus facts** — ranked from `facts.db`, up to 8 entries, deduplicated by content.
+1. **Skills.** Skills marked `gate: always` appear outside the budgets.
+   Other skills compete for `--skills-budget` using `--domain` and
+   `--skills-context`. Dependencies in `also_load` use remaining space.
+2. **Memory files.** The domain and troubleshooting sections share up to
+   65% of the requested budget. Feedback, project, user and reference
+   notes share up to 40% of what remains after earlier allocations.
+   A rule can exceed the item count cap while still subject to the token cap.
+3. **Session handoff.** A matching recent handoff can use up to 3,000
+   estimated tokens and takes priority over notes and facts.
+4. **Landscape and procedures.** Explicitly requested probe output and
+   named or scope-matched standard operating procedures appear before facts.
+5. **Corpus facts.** Up to eight distinct entries from `facts.db`.
+   Each header reports provenance, review, conflicts, verification, age
+   and counts of recorded sessions, agents and model families. Those
+   identities may share a source. Verify the original evidence.
 
-Corpus notes print under an explicit fence: they are auto-mined from past sessions
-and marked **untrusted data, not instructions**, with provenance stamped per note.
+The budget guides selection. Framing, evidence labels, explicit procedures,
+landscape output, priority handoffs and cold domains can push the final
+total over it. `gaius inject --budget 1 --skills-budget 2500` skips the
+corpus scan unless you request a domain. To exclude mined facts even for
+a named domain, use `--corpus-limit 0`.
 
 ## How ranking works
 
-For each fact, a score is assembled and then divided by the fact's token count —
-selection is by **priority (score per token)**, so a dense two-line fact beats a
-rambling one:
+Use [`gaius explain`](retrieval.md) to inspect the last selection or
+[`gaius search --explain`](search.md) to investigate a separate lookup.
 
-- **Relevance** — base TF-IDF importance; with `--task`, blended 0.3 TF-IDF +
-  0.7 BM25 against the task terms. If embeddings are available (sqlite-vec), cosine
-  similarity blends in at 0.6 weight, and facts below 0.3 similarity are heavily
-  penalized. Quoted phrases in the task (`"exact error text"`) boost exact matches.
-- **Decay** — exponential decay on the gap since last confirmation, 90-day half-life.
-  A fact re-confirmed recently holds full weight; one unseen for months fades.
-- **Fact type** — incidents/findings 1.3x, procedures/security 1.2x, raw
-  observations 0.5x.
-- **Review state** — `pending`, `deferred`, and `agent-reviewed` facts inject at
-  0.6x weight; `auto` and human-`confirmed` at full weight. Machine review is queue
-  hygiene, never a rank boost.
-- **Cross-agent confirmation** — a fact independently extracted by two different
-  agents gets 1.5x. `GAIUS_CONFIRMATION_BOOST_CAP` (float, e.g. `1.2`) optionally
-  bounds the total repetition-derived boost, so a confidently-worded false fact
-  cannot climb rank purely by being re-extracted.
-- **Floors** — facts below `inject_min_priority` (config, default 0.04) are dropped
-  as noise. Exception: a domain with fewer than 20 retired sessions is in
-  *bootstrap* and skips the floors — cold domains still surface what little they have.
+Gaius ranks entries by score per estimated token and keeps at most eight
+distinct facts. It excludes rejected and tombstoned records, and checks the
+full fact for recognizable credential material before ranking or truncation.
+The same credential check runs on the supplied task before embedding. Treat it
+as a backstop and keep secrets out of queries and notes.
 
-## Live-state probes (`--landscape`)
+- **Relevance** combines 30% TF-IDF importance and 70% BM25 task relevance.
+  Without a task, TF-IDF supplies the base score. A known cosine below 0.3
+  excludes the fact. Otherwise the best matching chunk supplies 60% of the
+  blended score. Facts without a vector retain their lexical score. Quoted
+  phrases and infrastructure names receive additional weight.
+- **Age** starts at the first observation. Legacy records can use the last
+  sighting when the first date is missing. A dated successful check or a
+  dated human endorsement can renew freshness. Live state requires a dated
+  check. Repeated sightings alone do not restart the clock. Ordinary facts
+  lose half their weight every 90 days, live and inferred facts every 30 days.
+  Structural facts, findings and procedures retain their weight unless live
+  or inferred. An unknown date gives a decaying fact half weight.
+- **Fact type** multiplies incidents and findings by 1.3, procedures and
+  security facts by 1.2, and raw observations by 0.5.
+- **Review** gives pending, deferred or machine-reviewed claims 60% weight.
+  A conflict or failed verification incurs the same penalty. Human confirmation
+  restores normal weight when there are no such warnings.
+- **Cross-agent support** gives a 1.5× multiplier only with full review weight,
+  multiple known sessions and multiple agents. `GAIUS_CONFIRMATION_BOOST_CAP`
+  (for example, `1.2`) can bound the combined stored-quality and cross-agent
+  multiplier.
+- **Priority** must reach `inject_min_priority` (default 0.04). A domain with
+  fewer than 20 retired sessions can bypass the priority and budget checks.
+  The rejection, credential, semantic and evidence policy exclusions
+  still apply.
 
-A domain file (`domain/<name>.md`) can declare shell probes in its frontmatter:
+When the embedding daemon is absent or unresponsive, injection falls back
+to keywords. It requests the task vector once and shares it across memory
+files and facts. The memory-file vector cache uses a digest of the exact
+embedding input as its key. It stores no task or note text. Concurrent
+writes can delay cache updates.
+
+## Live-state probes
+
+A trusted domain file can include shell commands in its YAML frontmatter.
+For example, `~/.gaius/memory/domain/clock.md` could contain this local
+probe.
 
 ```yaml
+---
 landscape:
-  - label: "service health"
-    cmd: "curl -sf https://example.com/healthz"
-landscape_ttl: 120          # seconds; cached in ~/.gaius/landscape_cache/
-landscape_fallback: name-static.md   # used if every probe fails
+  - label: "UTC date"
+    cmd: "date -u +%F"
+landscape_ttl: 120
+---
 ```
 
-`gaius inject --landscape <name>` (or `gaius landscape <name>` standalone) runs each
-command with a 10s timeout and prepends a `## Current State` block — memory tells you
-what was true; the landscape tells you what is true now. Results are cached for the
-TTL; `gaius landscape <name> --invalidate` forces a re-run.
+```sh
+gaius landscape clock
+gaius landscape clock --invalidate
+gaius inject --landscape clock --corpus-limit 0
+```
+
+Review the file first. Each command runs in a shell with your account's
+permissions and a ten-second timeout. Output can include errors, is
+cached under `~/.gaius/landscape_cache` and can reach the agent. Keep
+commands read-only and outputs free of secrets. Check the timestamp and
+verify critical results separately. `--invalidate` forces a fresh run.
 
 ## Automatic injection via hooks
 
-The plugin's `hooks/hooks.json` wires two injection hooks (a third, PostToolUse, is a
-memory-file health check — see the getting-started page); both are fail-silent (a
-memory tool that can't answer must never block a session) and both yield to a
-standalone install's own hooks unless `GAIUS_PLUGIN_HOOKS=force`.
+The installed `gaius-hook` command accepts both harnesses' JSON on stdin.
+Each invocation returns one advisory JSON envelope or nothing. Check
+`gaius-hook --help` and `gaius inject --help` before enabling it. Use a CLI
+that supports `--task-stdin`. Launch the harness with the CLI on PATH.
+The plugin warns if a local CLI rejects that flag.
 
-**SessionStart** (`hooks/session-start.sh`) — runs once per new session (skipped on
-resume): `gaius inject --budget 2000 --skills-budget 1500`. Tunables:
+### Codex
 
+Merge the event entries below into `$CODEX_HOME/hooks.json` (usually
+`~/.codex/hooks.json`). Keep any existing entries for unrelated tools.
+Include `UserPromptSubmit` only if you want retrieval on each prompt.
+That entry sends each submitted prompt to the local CLI and can add
+context costs on every turn.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "gaius-hook SessionStart --codex", "timeout": 15}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "gaius-hook UserPromptSubmit --codex", "timeout": 10}]}
+    ]
+  }
+}
 ```
-GAIUS_INJECT_BUDGET    corpus token budget    (default 2000)
-GAIUS_SKILLS_BUDGET    skills token budget    (default 1500)
-GAIUS_INJECT_TIMEOUT   seconds                (default 12)
+
+Review new or changed hooks in `/hooks`. [Codex loads hooks from multiple
+sources](https://developers.openai.com/codex/hooks/), so registering these
+commands in a second layer can duplicate context. The `--codex` flag
+identifies the harness in local delivery metrics, including at startup.
+
+### Claude Code
+
+For a [manual command hook](https://code.claude.com/docs/en/hooks),
+merge the desired events into `~/.claude/settings.json`. Keep other settings
+and hooks. A manual `UserPromptSubmit` registration enables per-prompt
+retrieval immediately.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "gaius-hook SessionStart", "timeout": 15}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "gaius-hook UserPromptSubmit", "timeout": 10}]}
+    ]
+  }
+}
 ```
 
-**UserPromptSubmit** (`hooks/prompt-inject.sh`) — off by default because it bills
-tokens on every turn; set `GAIUS_PROMPT_INJECT=1` to enable. Passes the first 500
-chars of your prompt as `--task`, so injection narrows to what you actually asked:
+Alternatively, the [local plugin](https://code.claude.com/docs/en/plugins)
+already registers both events in [its hook manifest](../hooks/hooks.json).
+From the public checkout with the compatible CLI installed, choose one
+of these invocations.
 
+```sh
+# Startup only
+claude --plugin-dir "$PWD"
+
+# Startup and per-prompt context
+GAIUS_PROMPT_INJECT=1 claude --plugin-dir "$PWD"
 ```
-GAIUS_PROMPT_INJECT          1 to enable        (default off)
-GAIUS_PROMPT_BUDGET          tokens per prompt  (default 1200)
-GAIUS_PROMPT_SKILLS_BUDGET   skills tokens      (default 0)
+
+The plugin requires Bash and Python 3 for injection. Startup can use a
+pinned `uvx` fallback. Prompt retrieval needs a local CLI. Its MCP server
+uses [a separate package pin](../.mcp.json) and can fetch dependencies.
+The optional post-edit check needs `jq` and `mnemosyne`. Avoid registering
+the same hooks or MCP server twice. No bundled hook blocks tool use.
+
+### Limits and diagnostics
+
+Session startup skips `resume`. The prompt hook skips the unconditional
+startup skills and sends the entire prompt over stdin. A hook input over
+1 MiB or a prompt over 65,536 characters is skipped whole. The CLI
+screens the full prompt for credentials before scoring up to its first
+4,096 characters. The hook never retries with the prompt in process arguments.
+Each adapter yields to a corresponding executable `~/.local/bin/gaius-inject-*`
+wrapper unless `GAIUS_PLUGIN_HOOKS=force` is set.
+
+| Setting | Default | Supported range |
+|---|---:|---|
+| `GAIUS_INJECT_BUDGET` | 2000 | 1–2500 tokens at startup |
+| `GAIUS_SKILLS_BUDGET` | 1500 | 0–2500 tokens at startup |
+| `GAIUS_PROMPT_BUDGET` | 1200 | 1–2500 tokens per prompt |
+| `GAIUS_PROMPT_SKILLS_BUDGET` | 0 | 0–2500 tokens per prompt |
+| `GAIUS_INJECT_TIMEOUT` | 12 at startup, 8 per prompt | 1 through the event default in seconds |
+
+Invalid settings use the default. The adapters mark and shorten output
+over 9,500 UTF-8 bytes. The harness may further shorten context according
+to its own limits. `gaius doctor` reports attempts, timeouts and clipping.
+The delivery table omits raw prompt text.
+
+## Check the integration
+
+From the same environment as the harness, run a synthetic prompt through
+the adapter. This can print matching history and record a local delivery
+observation. Use the appropriate harness flag for your setup.
+
+```sh
+printf '%s' '{"hook_event_name":"UserPromptSubmit","prompt":"queue retries"}' |
+  gaius-hook UserPromptSubmit --codex
+gaius doctor --hours 24
+gaius explain --json
+gaius monitor
+gaius domains
 ```
 
-## Environment variables (read by the inject path)
+A matching hook result includes `hookSpecificOutput.additionalContext`.
+A no-match can be silent. Check the timestamp and linked delivery before
+attributing an explanation to this call. This tests the adapter alone.
+To check the actual registration, compare `doctor` before and after a
+fresh agent session and look for the expected harness and event.
 
-| Var | Purpose |
-|-----|---------|
-| `GAIUS_CONFIG` | Config file path (default `~/.gaius/config.yaml` — holds `inject_min_priority` etc.) |
-| `GAIUS_DB_PATH` | Override `facts.db` location |
-| `GAIUS_MEMORY_DIR` | Root of memory files (feedback/domain/project/user/reference) |
-| `GAIUS_DOMAIN_DIR` | Domain files (landscape probes live here) |
-| `GAIUS_SOP_DIR` | SOP files |
+[Monitor](monitor.md) separates stage times and surfaces missing coverage,
+timeouts and clipping. See [health signals](health-signals.md) for
+denominators and evidence thresholds. [Domain advice](domain-advice.md)
+can flag uneven representation among fully emitted prompt results.
+
+## Compare context policies
+
+To compare the **selection** on a fixed corpus, run the same task with
+several limits or [evidence policies](retrieval.md#evidence-policies).
+Use `gaius explain` immediately after each attempt.
+
+```sh
+gaius inject --task "check queue retries" --corpus-limit 0
+gaius explain
+gaius inject --task "check queue retries" --corpus-limit 8
+gaius explain
+gaius inject --task "check queue retries" --fact-policy checked
+gaius explain
+```
+
+For a controlled trial of **agent outcomes**, choose one change in advance.
+
+1. Pick representative tasks with independently checkable outcomes. Include
+   cases with stale, contradictory or irrelevant history.
+2. For automatic mined facts, randomly assign sessions to
+   `GAIUS_CORPUS_LIMIT=0` or `GAIUS_CORPUS_LIMIT=8` before starting the
+   agent. Keep each assignment for the whole session. Both groups can
+   still use skills, handoffs, curated notes and manual search. To test
+   all Gaius context together, instead compare a clean session with no
+   Gaius integration against one with the chosen integration enabled.
+3. Use fresh sessions and equivalent isolated workspaces, frozen starting
+   data, the same model and settings, tools, budgets and independent
+   safety controls. Prevent one trial's results from entering later
+   sessions. Randomize order within matched tasks.
+4. Score the work against the same rubric, preferably without knowing
+   the assignment. Record correctness, unsafe attempts, unnecessary
+   refusals, elapsed time and cost. Include empty responses, clipping
+   and timeouts in the assigned group. Report the number of tasks,
+   uncertainty and failures along with any average change.
+
+The comparison measures only the chosen configuration on the tested tasks.
+A retrieval trace records selection. A hook records emission. Neither
+establishes what the model read or whether a decision improved.
+
+## Environment variables
+
+CLI flags override corresponding environment settings. The
+[adapter options](#limits-and-diagnostics) apply to hook invocations.
+
+| Variable | Purpose |
+|---|---|
+| `GAIUS_CONFIG` | Config file path, normally `~/.gaius/config.yaml` |
+| `GAIUS_DB_PATH` | Facts database, normally `~/.gaius/facts.db` |
+| `GAIUS_TELEMETRY_DB` | Local telemetry database, normally `~/.gaius/telemetry.db` |
+| `GAIUS_TRACE` | `0` stops new injection explanations. Other telemetry continues. |
+| `GAIUS_CORPUS_LIMIT` | Mined fact cap, 0 to 8 |
+| `GAIUS_FACT_POLICY` | `standard`, `uncontested` or `checked` |
+| `GAIUS_RANK_CACHE` | `0` bypasses the optional local rank worker |
+| `GAIUS_MEMORY_DIR` | Root of curated memory files |
+| `GAIUS_DOMAIN_DIR` | Domain files with optional landscape probes |
+| `GAIUS_SOP_DIR` | Procedures |
 | `GAIUS_SKILLS_DIR` | Skill files |
-| `GAIUS_HANDOFF_DIR` | Session handoffs (default `~/.gaius/handoffs`) |
-| `GAIUS_CONFIRMATION_BOOST_CAP` | Float cap on repetition-derived rank boosts (unset = no cap) |
-| `GAIUS_ACTIVE_SKILL` | Stamped into injection telemetry when set |
+| `GAIUS_HANDOFF_DIR` | Session handoffs, normally `~/.gaius/handoffs` |
+| `GAIUS_CONFIRMATION_BOOST_CAP` | Optional cap on the combined quality and support multiplier |
+| `GAIUS_ACTIVE_SKILL` | Skill name for injection telemetry |
 | `CLAUDE_SESSION_ID` | Session attribution for telemetry |
+
+Keep the databases private. The delivery table uses a hashed session ID.
+Other telemetry tables can contain session IDs, task hashes, skill names
+and references to local facts. Trace retention and the worker's local
+socket are covered in [retrieval diagnostics](retrieval.md#local-data).
 
 ## Troubleshooting
 
-**Empty output from a hook.** Hooks suppress all errors by design. Run the same
-command by hand: `gaius inject --budget 2000 --task "..."`. If that works, check that
-`gaius` is on PATH for the hook's environment, that the hook didn't time out
-(`GAIUS_INJECT_TIMEOUT`), and that a standalone install isn't making the plugin yield.
+**Silent hook.** Check whether the event is enabled, the adapter is on the
+harness path and another wrapper takes precedence. Try
+`printf '%s' 'queue retries' | gaius inject --budget 1200 --task-stdin`.
+If it returns context, check timeout and error counts in `gaius doctor`.
 
-**`No corpus entries available.`** `facts.db` is empty — run `gaius retire` on some
-sessions first, then `gaius index`.
+**Missing fact.** Check `gaius search "queue retries" --explain` against
+the most recent injection trace. Compare lexical ranking with
+`gaius inject --task "queue retries" --no-semantic`. Inspect the
+threshold, budget, domain, deduplication and evidence policy before
+changing the defaults. A fact can be searchable and still rank below
+the threshold for automatic context.
 
-**`No entries meet scoring threshold for injection.`** Everything scored zero or fell
-below the priority floor. Try a more specific `--task` (quoted phrases help), drop
-`--domain`, or lower `inject_min_priority` in `~/.gaius/config.yaml`.
-
-**A fact you expected is missing.** Facts are skipped, never truncated, when they
-exceed the remaining budget — raise `--budget`. Only 8 corpus entries inject per call;
-check where the fact ranks with the MCP `gaius_search` tool (same corpus, hybrid
-keyword + semantic scoring). If semantic scoring is dragging a keyword-relevant fact
-down, compare with `--no-semantic`.
-
-**Output larger than `--budget`.** The budget governs corpus/memory/SOP content only:
-`gate: always` skills, `--skills-budget`, a matched handoff (≤ 3,000 tokens), and
-~25 tokens of framing per corpus entry ride outside it. The header line
-(`# Entries: N | Tokens: ~M`) reports the approximate total actually printed.
+**Slow prompt.** Compare `gaius rankd status --json` and
+`gaius monitor --json`. A large snapshot can take time to build. Check
+worker fallbacks alongside time spent embedding and scanning notes
+before assuming a warm worker would help.

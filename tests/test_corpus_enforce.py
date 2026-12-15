@@ -39,17 +39,17 @@ def test_repetition_tier_demotes_auto_only(tmp_path):
     _seed(conn, [
         ("k1", "ops", "rep unverified auto",   "auto",    3, 0.9, None,        "agent", None),  # demote
         ("k2", "ops", "single sighting",       "auto",    1, 0.5, None,        "agent", None),  # cc<thr, keep
-        ("k3", "ops", "outcome verified",      "auto",    5, 0.9, "confirmed", "agent", None),  # verified, keep
+        ("k3", "ops", "unverified outcome",      "auto",    5, 0.9, "confirmed", "agent", None),  # no dated check
         ("k4", "ops", "human verified",        "auto",    5, 0.9, None,        "human", None),  # human, keep
         ("k5", "ops", "already pending",        "pending", 5, 0.9, None,        "agent", None),  # not auto, keep
         ("k6", "ops", "tombstoned",             "auto",    5, 0.9, None,        "agent", "2026-01-01"),  # dead, keep
     ])
     res = enforce_demote(conn)
-    assert res["repetition_demoted"] == 1
+    assert res["repetition_demoted"] == 2
     states = dict(conn.execute("SELECT fact_key, review_state FROM facts").fetchall())
-    assert states["k1"] == "pending"     # the only auto+repetition+unverified row
+    assert states["k1"] == "pending"
     assert states["k2"] == "auto"
-    assert states["k3"] == "auto"
+    assert states["k3"] == "pending"
     assert states["k4"] == "auto"
     assert states["k5"] == "pending"     # untouched (was already pending)
     assert states["k6"] == "auto"
@@ -113,3 +113,24 @@ def test_idempotent(tmp_path):
     assert first["repetition_demoted"] >= 1
     assert second["repetition_demoted"] == 0   # nothing left in 'auto' to demote
     assert second["contradiction_demoted"] == 0
+
+
+def test_demotion_respects_dated_checks_and_legacy_review(tmp_path):
+    conn = _db(tmp_path)
+    conn.execute("ALTER TABLE facts ADD COLUMN last_verified_at TEXT")
+    conn.execute("ALTER TABLE facts ADD COLUMN last_verification_result TEXT")
+    _seed(conn, [
+        ("a", "ops", "dated", "auto", 3, 0.2, None, "agent", None),
+        ("b", "ops", "ambiguous", "auto", 3, 0.2, "open_question", "agent", None),
+        ("c", "ops", "negative", "auto", 3, 0.2, "refuted", "agent", None),
+        ("d", "ops", "no date", "auto", 3, 0.2, None, "agent", None),
+        ("e", "ops", "rejected", "auto", 3, 0.2, "rejected", "agent", None),
+        ("a", "ops", "legacy endorsement", "auto", 1, 0.1, None, "human", None),
+        ("a", "ops", "divergent", "auto", 1, 0.9, "open_question", "agent", None),
+    ])
+    conn.execute("UPDATE facts SET last_verified_at='2020-01-01', last_verification_result='pass' "
+                 "WHERE fact_text='dated'")
+    conn.execute("UPDATE facts SET last_verification_result='passed' WHERE fact_key='d'")
+    assert enforce_demote(conn) == {"repetition_demoted": 3, "contradiction_demoted": 1}
+    pending = {r[0] for r in conn.execute("SELECT fact_text FROM facts WHERE review_state='pending'")}
+    assert pending == {"ambiguous", "negative", "no date", "divergent"}

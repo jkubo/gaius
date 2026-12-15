@@ -113,32 +113,77 @@ ambiguous too.
 
 ## Stage 3: verdicts on pending facts
 
-Verdicts operate on **facts** (integer id, shown by `gaius next`), not summaries
-(UUID prefix). That is the practical difference from `done`.
+Use the integer fact ID shown by `gaius next --facts`. For example,
+if the ID is 42, choose the verdict that matches what you know.
 
 | Command | Effect on the fact |
 |---|---|
-| `gaius confirm <id>` | `confidence=1.0`, `confidence_source='human'`, state `confirmed` — full inject weight |
-| `gaius reject <id>` | state `rejected` **and** `outcome='rejected'` — excluded from inject, retained in `facts.db` for audit |
-| `gaius defer <id>` | state `deferred` — `gaius next` re-surfaces it after 7 days |
+| `gaius confirm 42` | Record a dated human endorsement. |
+| `gaius confirm 42 --checked` | Also attest that you checked current evidence, such as service status or the relevant config. |
+| `gaius reject 42` | Exclude the claim from retrieval and retain it for audit. |
+| `gaius defer 42` | Reopen the pending claim after seven days. |
+| `gaius agent-review 42` | Mark automated review without granting human approval or a rank boost. |
 
-`reject` is the only way to remove a bad fact from circulation; `confirm` is the
-only way a fact reaches human-grade confidence.
+Confirmation, rejection and interactive quiz require a human terminal. Gaius
+checks for known agent environments including Codex, Claude Code and Grok.
+These checks help prevent mistakes. They cannot authenticate the person
+behind a terminal. `--checked` records the operator's attestation. Gaius
+doesn't run a command from the fact or inspect the evidence itself.
+
+When two claims conflict, examine both. Confirm the one you can support and
+reject an inaccurate counterpart. Confirming one alone leaves the conflict
+penalty in place. Rejecting the counterpart clears the active link without
+automatically approving the other claim.
+
+---
+
+## How to read the evidence
+
+A result can include a line like this one.
+
+```
+live review=human human-checked checked=3d sessions=4 agents=2 families=2
+```
+
+- **Sightings** count distinct recorded sessions, agents and model families.
+  Two agents may have copied the same source. Replaying a session adds no
+  evidence, and synthetic session names such as `mcp` and `http` are excluded
+  from the session count. Old aggregate confirmation totals can include
+  duplicates and cannot establish diversity.
+- **Review** distinguishes a human verdict from a machine review or an
+  unresolved claim. Historical `source='human'` alone implies no endorsement.
+- **Verification** records a dated check separately from an endorsement.
+  `human-checked` means a person attested to checking current evidence.
+  `passed` and `failed` describe a dated verification result. `unverified`
+  means there is no recognized result with a usable date.
+- **Age** measures time since the evidence that sets freshness. A repeat
+  mention never renews it. Missing historical review dates stay unknown.
 
 ---
 
 ## How facts reach inject
 
-`gaius inject --task "..." [--budget N]` selects from `facts.db` excluding
-tombstoned and rejected facts (`outcome != 'rejected'`), ranks by relevance to
-the task, and fills the token budget. `--budget` is optional and has a sensible
-default. Review state shapes rank, not membership:
+`gaius inject --task "inspect queue retention"` excludes rejected and
+tombstoned facts, then ranks eligible facts for relevance within a token
+budget. Several signals shape that ranking.
 
-- `auto` and `confirmed` facts rank at full weight (1.0)
-- `pending` and `deferred` facts are penalized (0.6) until settled
+- Pending, deferred and agent-reviewed facts retain 60% review weight.
+  Unresolved conflicts and failed checks also retain 60%. The cross-agent
+  bonus requires full review weight and multiple recorded agents and sessions.
+- Freshness starts at first observation. Legacy rows missing that date fall
+  back to the last recorded sighting. A dated human endorsement can renew a
+  non-live fact. Live state requires a dated successful check. A human
+  attestation with `--checked` also counts as a check.
+- Ordinary facts have a 90-day half-life. Live claims and inferences have a
+  30-day half-life, even if their provenance normally indicates durable
+  knowledge. Structural facts, findings and procedures otherwise retain full
+  freshness. Unknown age gets half weight on the decaying paths.
 
-So an unreviewed corpus is still useful on day one, and every verdict you issue
-sharpens it: confirm boosts, reject removes, defer parks.
+Ranking leaves the facts in the database. Optional retirement with
+`gaius decay --live-ttl-days 90` can soft-delete a live claim only when its
+last sighting and any successful check are older than 90 days. Preview the
+candidates first with `gaius decay --live-ttl-days 90 --dry-run`. Retirement
+doesn't check the service.
 
 ---
 

@@ -1,7 +1,8 @@
 """gaius telemetry — lightweight event logging for injection quality monitoring.
 
 Event types:
-  - prompt_events: every UserPromptSubmit hook invocation
+  - prompt_events: retrieval decisions, including startup and direct CLI invocations
+  - hook_deliveries: outer hook attempts and emitted context (owned by gaius-hook-emit)
   - enforcement_events: every PreToolUse hard-enforce check
   - session_summaries: aggregated at session stop
   - session_profiles: one row per session with kub0.profile.sha256 (BA-6)
@@ -12,6 +13,14 @@ Event types:
 
 DB lives at ~/.gaius/telemetry.db (separate from facts.db — no schema coupling).
 GAIUS_TELEMETRY_DB env var overrides the path (tests / sandboxes).
+
+Enforcement spool (2026-10-06): the managed PreToolUse gates (gaius-hard-enforce,
+gaius-worker-tier-guard) no longer import this module: doing so ran user-tree code before
+the gate decided. They append one JSON line per event to
+~/.gaius/spool/enforcement_events.jsonl (GAIUS_ENFORCEMENT_SPOOL overrides, reader side only)
+and ingest_enforcement_spool() moves the lines into enforcement_events. It runs from every
+gaius-observe call (`tool-event`), before get_summary()/get_violations(), and on demand:
+`python3 -m gaius.telemetry ingest-enforcement`.
 """
 
 import hashlib
@@ -22,7 +31,15 @@ import sqlite3
 import time
 from pathlib import Path
 
+# No cycle: gaius/__init__ loads _core (and with it extract) before this body
+# runs, and extract imports nothing from telemetry.
+from gaius.extract import RE_AWS_SECRET_ACCESS_KEY, RE_SECRET_PREFIX
+from gaius.hook_observer import prepare_telemetry_db
+
 _DB_PATH = Path(os.environ.get("GAIUS_TELEMETRY_DB") or (Path.home() / ".gaius" / "telemetry.db"))
+_SPOOL_PATH = Path(os.environ.get("GAIUS_ENFORCEMENT_SPOOL")
+                   or (Path.home() / ".gaius" / "spool" / "enforcement_events.jsonl"))
+_SPOOL_COLS = ("ts", "session_id", "command_hash", "check_name", "result", "skill", "message")
 _conn = None
 _BA1_COLS_OK = True   # set by _init_schema; False => BA-1 migration didn't land
 
@@ -30,7 +47,7 @@ _BA1_COLS_OK = True   # set by _init_schema; False => BA-1 migration didn't land
 def _get_conn() -> sqlite3.Connection:
     global _conn
     if _conn is None:
-        _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        prepare_telemetry_db(_DB_PATH)
         _conn = sqlite3.connect(str(_DB_PATH), timeout=5)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
@@ -288,7 +305,7 @@ def log_prompt_event(
     active_skill: str = "",
 ):
     conn = _get_conn()
-    conn.execute(
+    row = conn.execute(
         """INSERT INTO prompt_events
            (ts, session_id, prompt_hash, prompt_len, terms_raw, terms_filtered,
             skip_reason, entries_injected, memory_files_injected, memory_types,
@@ -299,7 +316,18 @@ def log_prompt_event(
          json.dumps(memory_types) if memory_types else None,
          tokens_used, budget, top_cosine, active_skill)
     )
+    # The parent knows what fit in the envelope. Join its row without
+    # extending prompt_events or matching repeated prompts by hash/time.
+    attempt = os.environ.get("GAIUS_DELIVERY_ID")
+    if attempt:
+        try:
+            conn.execute("""UPDATE hook_deliveries SET prompt_event_id = ?
+                WHERE id = ? AND finished_at IS NULL AND prompt_event_id IS NULL""",
+                         (row.lastrowid, attempt))
+        except sqlite3.Error:
+            pass  # older or unavailable observer, keep the retrieval record
     conn.commit()
+    return row.lastrowid
 
 
 def log_enforcement_event(
@@ -318,6 +346,88 @@ def log_enforcement_event(
         (time.time(), session_id, command_hash, check_name, result, skill, message)
     )
     conn.commit()
+
+
+def ingest_enforcement_spool(path: Path | None = None) -> int:
+    """Move spooled enforcement events into enforcement_events; returns rows ingested.
+
+    The spool is the hooks' append-only hand-off (see the module docstring). Writers append
+    one whole line under flock(LOCK_EX); this takes the same lock only long enough to read
+    and truncate, so a hook never waits on the database. Lines that are not a JSON object
+    with a numeric ts are dropped. If the insert fails, the lines are appended back so the
+    next run retries them. Never follows a symlink at the spool path; a non-regular file
+    there is ignored.
+    """
+    import fcntl
+    import stat as _st
+
+    p = Path(path) if path is not None else _SPOOL_PATH
+    try:
+        fd = os.open(str(p), os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return 0
+    data = b""
+    try:
+        st = os.fstat(fd)
+        if not _st.S_ISREG(st.st_mode) or st.st_size == 0:
+            return 0
+        for _ in range(200):  # ~2s, then leave it for the next run
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.01)
+        else:
+            return 0
+        chunks = []
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+        data = b"".join(chunks)
+        os.ftruncate(fd, 0)
+    except OSError:
+        return 0
+    finally:
+        os.close(fd)
+
+    rows = []
+    for raw in data.split(b"\n"):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(rec, dict) or not isinstance(rec.get("ts"), (int, float)) \
+                or isinstance(rec.get("ts"), bool):
+            continue
+        rows.append(tuple([float(rec["ts"])] + [
+            "" if rec.get(c) is None else str(rec.get(c)) for c in _SPOOL_COLS[1:]]))
+    if not rows:
+        return 0
+    try:
+        conn = _get_conn()
+        conn.executemany(
+            """INSERT INTO enforcement_events
+               (ts, session_id, command_hash, check_name, result, skill, message)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""", rows)
+        conn.commit()
+    except Exception:
+        try:  # put them back for the next run; best-effort
+            wfd = os.open(str(p), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+                          | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(wfd, fcntl.LOCK_EX)
+                os.write(wfd, data if data.endswith(b"\n") else data + b"\n")
+            finally:
+                os.close(wfd)
+        except OSError:
+            pass
+        return 0
+    return len(rows)
 
 
 def log_injection_fact(
@@ -403,9 +513,20 @@ _REDACT_PATTERNS = [re.compile(p) for p in (
     r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b",  # JWT
     r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}",       # Authorization: Bearer …
     # key=value / key: value assignments — keep the key name, drop the value
-    # (lookahead skips values already masked by the key-name pass)
+    # (lookahead skips values already masked by the key-name pass). A quoted
+    # value goes whole, spaces and closing quote included, up to the same quote
+    # at the same escape depth: `"` or `'`, `\"` in canonical JSON, `\\\"` one
+    # JSON level deeper. A quote behind a backslash is inside the value, and an
+    # empty value is left alone. An unterminated or 200+ character quoted value
+    # falls through to the bare form, which masks up to the next space or quote.
     r"(?i)\b(api[_-]?key|apikey|token|secret|passwd|password|client[_-]?secret|auth)\b"
-    r"['\"]?\s*[:=]\s*['\"]?(?!\[REDACTED\])[^\s'\",;&]{6,}",
+    r"(?:\\*['\"])?\s*[:=]\s*"
+    r"(?:(\\*)(['\"])(?!\[REDACTED\])(?:(?!(?<!\\)\2\3).){6,200}?(?<!\\)\2\3"
+    r"|(?:\\*['\"])?(?!\[REDACTED\])[^\s'\",;&]{6,}(?<!\\))",
+    # AWS-style secret keys (AWS_SECRET_ACCESS_KEY, MINIO_…, secretAccessKey),
+    # which `\bsecret\b` above cannot see inside the underscored name. The
+    # pattern lives in extract, where has_credential() drops on the same object.
+    RE_AWS_SECRET_ACCESS_KEY,
 )]
 
 
@@ -447,6 +568,11 @@ def redact_args(tool_input) -> str:
             else _REDACTED,
             text,
         )
+    # Vendor-prefix shapes (k0orch_, k0otlp_, xai-, …): the same matcher object
+    # scrub.py drops on. Plain _REDACTED, because its outer capture group would
+    # make the key-keeping lambda above echo the token itself. Runs after the
+    # private-key block pattern, which needs the BEGIN header intact.
+    text = RE_SECRET_PREFIX.sub(_REDACTED, text)
     if len(text) > _REDACT_MAX:
         text = text[:_REDACT_MAX] + f"…[+{len(text) - _REDACT_MAX} chars]"
     return text
@@ -573,35 +699,46 @@ def _cli_tool_event(argv: list) -> int:
                        call_id=call_id)
     except Exception:
         pass  # never fail the hook
+    try:  # drain what the managed gates spooled; one stat when there is nothing
+        ingest_enforcement_spool()
+    except Exception:
+        pass
     return 0
 
 
 def get_summary(hours: int = 24) -> dict:
     """Aggregate telemetry for dashboard display."""
+    try:
+        ingest_enforcement_spool()
+    except Exception:
+        pass
     conn = _get_conn()
     cutoff = time.time() - hours * 3600
 
-    # Prompt quality
-    total = conn.execute("SELECT COUNT(*) FROM prompt_events WHERE ts > ?", (cutoff,)).fetchone()[0]
-    injected = conn.execute(
-        "SELECT COUNT(*) FROM prompt_events WHERE ts > ? AND skip_reason IS NULL", (cutoff,)
-    ).fetchone()[0]
-    skipped = conn.execute(
-        "SELECT skip_reason, COUNT(*) FROM prompt_events WHERE ts > ? AND skip_reason IS NOT NULL GROUP BY skip_reason",
-        (cutoff,)
+    # Standalone adapters historically used a one-token budget at startup.
+    # The plugin can use any budget. Exclude linked SessionStart events,
+    # including incomplete attempts, while retaining older databases that
+    # have never run a hook. Filter NULL links before applying NOT IN.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(hook_deliveries)")}
+    startup_filter = ""
+    if {"event", "prompt_event_id"} <= columns:
+        startup_filter = """AND id NOT IN (
+            SELECT prompt_event_id FROM hook_deliveries
+            WHERE event='SessionStart' AND prompt_event_id IS NOT NULL
+        )"""
+    groups = conn.execute(
+        f"""SELECT skip_reason, COUNT(*), AVG(terms_filtered),
+                  AVG(entries_injected), AVG(tokens_used), AVG(budget)
+           FROM prompt_events
+           WHERE ts > ? AND NOT (prompt_len IS 0 AND budget IS 1)
+           {startup_filter}
+           GROUP BY skip_reason""", (cutoff,)
     ).fetchall()
-    avg_terms = conn.execute(
-        "SELECT AVG(terms_filtered) FROM prompt_events WHERE ts > ? AND skip_reason IS NULL", (cutoff,)
-    ).fetchone()[0]
-    avg_entries = conn.execute(
-        "SELECT AVG(entries_injected) FROM prompt_events WHERE ts > ? AND skip_reason IS NULL", (cutoff,)
-    ).fetchone()[0]
-    avg_tokens = conn.execute(
-        "SELECT AVG(tokens_used) FROM prompt_events WHERE ts > ? AND skip_reason IS NULL", (cutoff,)
-    ).fetchone()[0]
-    avg_budget = conn.execute(
-        "SELECT AVG(budget) FROM prompt_events WHERE ts > ? AND skip_reason IS NULL", (cutoff,)
-    ).fetchone()[0]
+    total = sum(row[1] for row in groups)
+    skipped = [row for row in groups if row[0] is not None]
+    injected, avg_terms, avg_entries, avg_tokens, avg_budget = next(
+        (row[1:] for row in groups if row[0] is None), (0, 0, 0, 0, 0)
+    )
 
     # Enforcement
     blocks = conn.execute(
@@ -670,6 +807,10 @@ def get_summary(hours: int = 24) -> dict:
 
 def get_violations(limit: int = 50) -> list[dict]:
     """Get recent enforcement events for review."""
+    try:
+        ingest_enforcement_spool()
+    except Exception:
+        pass
     conn = _get_conn()
     rows = conn.execute(
         "SELECT * FROM enforcement_events WHERE result IN ('block','bypass') ORDER BY ts DESC LIMIT ?",
@@ -771,6 +912,9 @@ if __name__ == "__main__":
     _args = sys.argv[1:]
     if _args and _args[0] == "tool-event":
         sys.exit(_cli_tool_event(_args[1:]))
+    if _args and _args[0] == "ingest-enforcement":
+        print(f"ingested {ingest_enforcement_spool()} enforcement event(s) from {_SPOOL_PATH}")
+        sys.exit(0)
     if _args and _args[0] == "session-start":
         sys.exit(_cli_session_start(_args[1:]))
     if _args and _args[0] in ("profile", "profile-hash", "profile-env"):

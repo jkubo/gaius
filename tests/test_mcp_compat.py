@@ -91,6 +91,7 @@ def _child_env(root: Path, db_path: Path, telemetry_path: Path, session_uuid: st
         "GAIUS_MEMORY_DIR": str(memory),
         "GAIUS_DOMAIN_DIR": str(domain),
         "GAIUS_SKILLS_DIR": str(skills),
+        "HF_HUB_OFFLINE": "1",
         "HF_HOME": str(cache / "hf"),
         "SENTENCE_TRANSFORMERS_HOME": str(cache / "sentence-transformers"),
         "XDG_CACHE_HOME": str(cache),
@@ -154,7 +155,7 @@ async def _stdio_round(db_path: Path, telemetry_path: Path, session_uuid: str, f
 
 
 def test_stdio_lifecycle_across_two_session_uuids(tmp_path):
-    """initialize, all seven tools, stats, fact_add, distinct session attribution, source=mcp."""
+    """initialize, registered tools, stats, fact_add, distinct session attribution, source=mcp."""
     from gaius.facts import init_db
 
     db_path = tmp_path / "facts.db"
@@ -291,8 +292,7 @@ def test_concurrent_stdio_records_every_telemetry_row(tmp_path):
 
     assert len(fact_results) == CONCURRENT_BATCHES
     assert "Fact recorded" in fact_results[0]
-    assert "confirmations: 2" in fact_results[1]
-    assert "confirmations: 3" in fact_results[2]
+    assert all("confirmations: 1" in reply for reply in fact_results[1:])
 
     conn = sqlite3.connect(db_path)
     try:
@@ -305,7 +305,7 @@ def test_concurrent_stdio_records_every_telemetry_row(tmp_path):
     assert row is not None, "fact_add did not write the temporary database"
     assert json.loads(row[0]) == ["mcp-compat"]
     assert json.loads(row[1]) == [session_uuid]
-    assert row[2] == CONCURRENT_BATCHES
+    assert row[2] == 1  # same session across all three batches
     assert row[3] == ""
 
     expected = CONCURRENT_BATCHES * (STATS_PER_BATCH + 1)

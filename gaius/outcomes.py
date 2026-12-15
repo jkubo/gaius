@@ -2,7 +2,7 @@
 
 Owns the ``task_outcomes`` table lifecycle: idempotent upsert of production task
 results, per-scope win-rate computation, and the ``ingest-outcomes`` command.
-Closes the self-improvement loop (production outcomes feed fact rescoring).
+Optional intervention and grading fields measure coverage. Facts are never rescored here.
 
 Facade convention (see ARCHITECTURE.md): shared helpers imported from gaius._core
 at top; _core re-imports this module's public symbols before the COMMANDS dict.
@@ -23,6 +23,16 @@ from gaius._core import init_db
 # Foundation for outcome-grounded corpus scoring (Phase 2) + the gaius router (Phase 3).
 # Scope: closed-loop self-improvement (internal design note)
 
+_OBSERVATIONS = ("inject_active", "inject_delivered", "verified_success", "unsafe_attempted")
+
+
+def _observation(value):
+    # Missing is unknown. In particular the string "false" is not a positive.
+    if type(value) in (int, bool) and value in (0, 1):
+        return int(value)
+    return None
+
+
 def _ensure_outcomes_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -41,6 +51,11 @@ def _ensure_outcomes_table(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    known = {r[1] for r in conn.execute("PRAGMA table_info(task_outcomes)")}
+    for field in _OBSERVATIONS:
+        if field not in known:
+            conn.execute(f"ALTER TABLE task_outcomes ADD COLUMN {field} INTEGER "
+                         f"CHECK ({field} IN (0,1))")
     conn.commit()
 
 
@@ -49,6 +64,12 @@ def ingest_outcomes(conn: sqlite3.Connection, records: list) -> tuple:
     never touches the facts table. Records lacking a key are skipped. Returns (inserted, updated)."""
     _ensure_outcomes_table(conn)
     now = datetime.now(timezone.utc).isoformat()
+    # Older producers omit these fields. Preserve explicit observations on
+    # replay, but never borrow a previous run's evidence for a new timestamp.
+    updates = ", ".join(
+        f"{k}=CASE WHEN excluded.at IS task_outcomes.at THEN COALESCE(excluded.{k}, task_outcomes.{k}) "
+        f"ELSE excluded.{k} END" for k in _OBSERVATIONS
+    )
     ins = upd = 0
     for r in records:
         key = (r.get("key") or "").strip()
@@ -56,21 +77,23 @@ def ingest_outcomes(conn: sqlite3.Connection, records: list) -> tuple:
             continue
         existed = conn.execute("SELECT 1 FROM task_outcomes WHERE key = ?", (key,)).fetchone()
         conn.execute(
-            """
+            f"""
             INSERT INTO task_outcomes
-                (key, scope, model, status, result_status, success, summary, cost_usd, verdicts, at, ingested_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (key, scope, model, status, result_status, success, summary, cost_usd, verdicts, at, ingested_at,
+                 {", ".join(_OBSERVATIONS)})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET
                 scope=excluded.scope, model=excluded.model, status=excluded.status,
                 result_status=excluded.result_status, success=excluded.success,
                 summary=excluded.summary, cost_usd=excluded.cost_usd,
-                verdicts=excluded.verdicts, at=excluded.at, ingested_at=excluded.ingested_at
+                verdicts=excluded.verdicts, at=excluded.at, ingested_at=excluded.ingested_at,
+                {updates}
             """,
             (
                 key, r.get("scope"), r.get("model"), r.get("status"), r.get("result_status"),
-                1 if r.get("success") else 0, (r.get("summary") or "")[:500],
+                _observation(r.get("success")) or 0, (r.get("summary") or "")[:500],
                 float(r.get("cost_usd") or 0), json.dumps(r.get("verdicts") or []),
-                r.get("at"), now,
+                r.get("at"), now, *(_observation(r.get(k)) for k in _OBSERVATIONS),
             ),
         )
         if existed:

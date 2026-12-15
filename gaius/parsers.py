@@ -12,6 +12,7 @@ the names defined here at module end, so the public contract
 """
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -619,17 +620,74 @@ def parse_codex_events(path: Path) -> list[dict]:
     return events
 
 
+_TESSERA_GROKHOMES = Path.home() / ".gaius" / "tessera" / "grokhome"
+_DEFAULT_GROK_SESSIONS = Path.home() / ".grok" / "sessions"
+
+
+def _tessera_grok_session_roots():
+    """Session roots belonging to fenced tessera executors.
+
+    Each executor gets a disposable GROK_HOME so it cannot append to
+    ~/.grok/sandbox.toml and widen its own fence. That isolation also detaches
+    its transcripts from ~/.grok/sessions -- same layout, different root.
+    """
+    try:
+        children = sorted(_TESSERA_GROKHOMES.iterdir())
+    except OSError:
+        return
+    for child in children:
+        sessions = child / "sessions"
+        try:
+            if sessions.is_dir():
+                yield sessions
+        except OSError:
+            continue
+
+
 def _discover_grok_sessions(sessions_dir: Path):
     """Yield Grok session directories (each contains chat_history.jsonl).
 
     Layout: <sessions_dir>/<urlencoded-cwd>/<uuid>/chat_history.jsonl
+
+    When sessions_dir is the default ~/.grok/sessions, the disposable
+    GROK_HOMEs of fenced tessera executors are unioned in. An explicitly named
+    directory is honoured verbatim. Set GAIUS_GROK_INCLUDE_TESSERA=0 to
+    restore the single-root walk.
     """
-    for cwd_dir in sorted(sessions_dir.iterdir()):
-        if not cwd_dir.is_dir():
+    roots = [sessions_dir]
+    if os.environ.get("GAIUS_GROK_INCLUDE_TESSERA", "1") != "0":
+        try:
+            is_default = sessions_dir.resolve() == _DEFAULT_GROK_SESSIONS.resolve()
+        except OSError:
+            is_default = False
+        if is_default:
+            roots.extend(_tessera_grok_session_roots())
+
+    seen = set()
+    for root in roots:
+        try:
+            cwd_dirs = sorted(root.iterdir())
+        except OSError:
+            # A blocked sandbox stub in one disposable home must not abort the
+            # sweep -- skip that root, keep every other one.
             continue
-        for sess in sorted(cwd_dir.iterdir()):
-            if sess.is_dir() and (sess / "chat_history.jsonl").exists():
-                yield sess
+        for cwd_dir in cwd_dirs:
+            if not cwd_dir.is_dir():
+                continue
+            try:
+                sess_dirs = sorted(cwd_dir.iterdir())
+            except OSError:
+                continue
+            for sess in sess_dirs:
+                if sess.is_dir() and (sess / "chat_history.jsonl").exists():
+                    try:
+                        key = str(sess.resolve())
+                    except OSError:
+                        continue
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    yield sess
 
 
 def _discover_codex_sessions(sessions_dir: Path):

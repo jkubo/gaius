@@ -1,8 +1,7 @@
 """gaius quiz — HITL loop.
 
 Mutating quiz refuses an agent environment. --report is read-only.
-First confirm writes confidence_source='human'; a repeat only moves the box
-and does not bump confirmation_count.
+Each confirm renews the endorsement without bumping confirmation_count.
 """
 import os
 import sqlite3
@@ -46,10 +45,8 @@ def _insert(conn, key="k1", text="a structural fact", domain="ops",
 
 
 def test_running_as_agent_sees_grok_and_claude(monkeypatch):
-    monkeypatch.delenv("GROK_AGENT", raising=False)
-    monkeypatch.delenv("GROK_SESSION_ID", raising=False)
-    monkeypatch.delenv("CLAUDECODE", raising=False)
-    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    for k in _AGENT_ENV:
+        monkeypatch.delenv(k, raising=False)
     assert running_as_agent() is False
     monkeypatch.setenv("GROK_AGENT", "1")
     assert running_as_agent() is True

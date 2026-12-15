@@ -42,6 +42,7 @@ from gaius.recentstate import (
     _has_done_marker,
     _has_veto,
     _has_pin,
+    pin_removals,
     _bullet_date,
     _section_date,
 )
@@ -236,6 +237,13 @@ class TestPredicates:
     def test_trailing_markdown_link(self):
         assert _has_trailing_pointer("text [cd](project/cd.md)")
         assert _has_trailing_pointer("text → [seo](project/seo.md), [rev](project/rev.md)")
+
+    def test_middot_separated_targets(self):
+        # Gap 93: the index's own house separator. Two live bullets ended this way and
+        # read as pointer-less, so recent-roll could never take them.
+        assert _has_trailing_pointer(
+            "text → `project/a.md` · `troubleshooting/b.md`")
+        assert _has_trailing_pointer("text → project/a.md · troubleshooting/b.md")
 
     def test_inline_arrow_is_not_trailing_pointer(self):
         assert not _has_trailing_pointer("migrated LINSTOR→tailscale, done.")
@@ -443,6 +451,49 @@ class TestCliMessage:
         assert "would evict 1" in out
         assert mem.read_text() == content   # dry-run: no write
 
+    def test_all_pinned_and_no_section_print_differently(self, tmp_path, capsys):
+        """The two empty-result cases must not share one byte-identical sentence.
+
+        'scanned N bullets, all pinned' used to print the same line as
+        'scanned nothing because no dated section matched'. Fail if they still do.
+        """
+        arch = str(tmp_path / "archive")
+
+        no_section = tmp_path / "no-section.md"
+        no_section.write_text(
+            "# MEMORY\n\n## Project Files\n\n- **P**: [x](project/p.md) no dated section\n"
+        )
+        rc = cmd_recent_roll(["--dry-run", "--memory-file", str(no_section),
+                              "--archive-dir", arch])
+        assert rc == 0
+        none_out = capsys.readouterr().out
+
+        all_pinned = tmp_path / "all-pinned.md"
+        all_pinned.write_text(_doc(
+            "- **E**: 📌 `drbd-socket-guard` pinned. → project/e.md",
+            "- **F**: 📌 `flannel-mtu` pinned. → project/f.md",
+        ))
+        rc = cmd_recent_roll(["--dry-run", "--memory-file", str(all_pinned),
+                              "--archive-dir", arch])
+        assert rc == 0
+        pinned_out = capsys.readouterr().out
+
+        assert none_out != pinned_out
+        assert none_out == (
+            "[recent-roll] nothing to evict — no homed, pointered bullet "
+            "survived the gate (📌 veto still on; pass --ignore-pins to override).\n"
+        )
+        assert "scanned 2 bullet(s)" in pinned_out
+        assert "2 pinned" in pinned_out
+
+        census = roll_recent_state(all_pinned, tmp_path / "archive", dry_run=True)
+        assert census["scanned_count"] == 2
+        assert census["pinned_count"] == 2
+        assert census["evicted"] == []
+        empty = roll_recent_state(no_section, tmp_path / "archive", dry_run=True)
+        assert empty["scanned_count"] == 0
+        assert empty["pinned_count"] == 0
+
 
 class TestDryRun:
     def test_dry_run_mutates_nothing(self, tmp_path):
@@ -617,14 +668,27 @@ class TestIndexLists:
         assert index_lists(tmp_path, "feedback/feedback_no_git_stash.md") is True
         assert index_lists(tmp_path, "feedback/feedback_other.md") is False
 
-    def test_unreadable_index_is_false(self, tmp_path):
+    def test_unreadable_index_is_false(self, tmp_path, monkeypatch):
         _write_home(tmp_path, "project/a.md", "tok")
-        idx = _write_index(tmp_path, "project", "a.md")
-        idx.chmod(0)
-        try:
-            assert index_lists(tmp_path, "project/a.md") is False
-        finally:
-            idx.chmod(0o644)
+        _write_index(tmp_path, "project", "a.md")
+
+        # Do NOT simulate this with idx.chmod(0). CI runs the job container as root,
+        # and root bypasses permission bits: the read succeeds, index_lists returns
+        # True, and the test fails for a reason unrelated to the code under test.
+        # (It passed locally as an unprivileged user and failed only in CI — invisible
+        # for four months, because no CI run reached pytest.) A directory in place of
+        # the file does not work either: index_lists gates on is_file() first and
+        # would return None, not False. Raise from the read so the `except OSError`
+        # branch is exercised identically for every user.
+        real_read_text = Path.read_text
+
+        def unreadable(self, *args, **kwargs):
+            if self.name == "INDEX.md":
+                raise PermissionError(13, "Permission denied")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", unreadable)
+        assert index_lists(tmp_path, "project/a.md") is False
 
 
 class TestIndexReachProvider:
@@ -773,3 +837,137 @@ class TestIndexTreesContract:
         assert index_lists(tmp_path, "feedback/feedback_alpha.md") is True
         assert index_lists(tmp_path, "feedback/feedback_beta.md") is False
         assert index_lists(tmp_path, "domain/security.md") is None
+
+
+class TestMultiSectionScope:
+    """Gap 66 (2026-08-24, mnemos #259): the roll must scan EVERY ``## Recent
+    State`` section, not just the newest.
+
+    The pre-fix scan took the first matching header and ``break``-ed, then walked
+    only to the next ``## ``. Live MEMORY.md carried 7 sections, so the roll could
+    only ever see 1 of 14 bullets and reported "nothing to evict" regardless of
+    pins or homing — which is why the roll kept being written off as a disproven
+    byte lever (Gaps 32/60) when the gate itself was working correctly. Scope had
+    been left age-shaped by the #123 redesign that replaced the age gate with homing.
+    """
+
+    def test_evictable_bullet_in_older_section_is_reached(self, tmp_path):
+        mem = tmp_path / "MEMORY.md"
+        mem.write_text(
+            "# MEMORY\n\n"
+            "## Project Files\n\n- **P**: [x](project/p.md) terse index line\n\n"
+            "## Recent State (2026-07-20)\n\n- **N**: newest, no pointer\n\n"
+            "## Recent State (2026-07-10)\n\n" + EVICTABLE + "\n"
+        )
+        _write_home(tmp_path, "project/a.md", *EVICTABLE_SIG)
+        res = roll_recent_state(mem, tmp_path / "archive", max_age_days=7)
+        assert len(res["evicted"]) == 1
+        after = mem.read_text()
+        assert "**A**" not in after                        # older-section bullet reached
+        assert "**N**" in after                            # newest section untouched
+        assert "## Recent State (2026-07-10)" in after     # header itself preserved
+
+    def test_newest_section_still_evicts(self, tmp_path):
+        """Widening the scope must not regress the original single-section behaviour."""
+        mem = tmp_path / "MEMORY.md"
+        mem.write_text(
+            "# MEMORY\n\n## Recent State (2026-07-20)\n\n" + EVICTABLE + "\n\n"
+            "## Recent State (2026-07-10)\n\n- **Z**: no pointer\n"
+        )
+        _write_home(tmp_path, "project/a.md", *EVICTABLE_SIG)
+        res = roll_recent_state(mem, tmp_path / "archive", max_age_days=7)
+        assert len(res["evicted"]) == 1
+        assert "**A**" not in mem.read_text()
+        assert "**Z**" in mem.read_text()                  # unpointered bullet never evicts
+
+
+class TestSymlinkedMemoryFile:
+    """``~/.claude/team-recent-state.md`` is a FILE symlink into the memory repo, and it
+    is the documented ``--memory-file``. Two defects hid behind each other (2026-09-30):
+    homes resolved against the LINK's parent (``~/.claude/``), so nothing was ever homed
+    and every run reported a plausible "nothing to evict"; and had anything evicted,
+    ``os.replace`` onto the link would have swapped the symlink for a regular file,
+    forking the repo copy."""
+
+    def _link(self, tmp_path, *bullets):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        real = repo / "team-recent-state.md"
+        real.write_text(_doc(*bullets))
+        dot = tmp_path / "dotclaude"
+        dot.mkdir()
+        link = dot / "team-recent-state.md"
+        link.symlink_to(real)
+        return repo, real, dot, link
+
+    def test_homes_resolve_against_the_real_file_not_the_link(self, tmp_path):
+        repo, real, _dot, link = self._link(tmp_path, EVICTABLE)
+        _write_home(repo, "project/a.md", *EVICTABLE_SIG)       # home ONLY beside the target
+        res = roll_recent_state(link, tmp_path / "archive", max_age_days=7)
+        assert len(res["evicted"]) == 1
+        assert "**A**" not in real.read_text()
+
+    def test_eviction_writes_through_the_link(self, tmp_path):
+        repo, real, dot, link = self._link(tmp_path, EVICTABLE)
+        _write_home(repo, "project/a.md", *EVICTABLE_SIG)
+        _write_home(dot, "project/a.md", *EVICTABLE_SIG)        # decoy: homing passes either way
+        res = roll_recent_state(link, tmp_path / "archive", max_age_days=7)
+        assert len(res["evicted"]) == 1
+        assert link.is_symlink()                                 # the link survived
+        assert link.resolve() == real.resolve()
+        assert "**A**" not in real.read_text()                   # the repo copy changed
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Gap 93: a protected bullet may leave only into the archive
+# ─────────────────────────────────────────────────────────────────────────────
+
+PIN_A = "- 📌 🔴 **alpha bullet that names a distinctive fact** detail a → project/a.md"
+PIN_B = "- 📌 ✅ **bravo bullet with its own distinctive claim** detail b → project/b.md"
+PLAIN = "- 🔴 **unpinned bullet, recent-roll's to evict** → project/c.md"
+
+
+class TestPinRemovals:
+    def _doc(self, *bullets):
+        return "## Recent State (2026-10-24)\n" + "\n".join(bullets) + "\n"
+
+    def test_bare_delete_of_a_pinned_bullet_is_reported(self):
+        lost = pin_removals(self._doc(PIN_A, PIN_B), self._doc(PIN_B), keep_text="")
+        assert lost == [PIN_A]
+
+    def test_delete_after_archiving_passes(self):
+        archive = "## Evicted\n" + PIN_A + "\n"
+        assert pin_removals(self._doc(PIN_A, PIN_B), self._doc(PIN_B), archive) == []
+
+    def test_archive_matched_by_headline_after_a_small_edit(self):
+        archive = PIN_A.replace("detail a", "older detail") + "\n"
+        assert pin_removals(self._doc(PIN_A), self._doc(), archive) == []
+
+    def test_compression_keeps_the_count_and_passes(self):
+        shorter = PIN_A.replace(" detail a", "")
+        assert pin_removals(self._doc(PIN_A, PIN_B), self._doc(shorter, PIN_B), "") == []
+
+    def test_unpinned_bullets_are_not_protected_outside_gate_files(self):
+        assert pin_removals(self._doc(PLAIN, PIN_B), self._doc(PIN_B), "") == []
+
+    def test_gate_files_protect_every_bullet(self):
+        assert pin_removals(self._doc(PLAIN, PIN_B), self._doc(PIN_B), "",
+                            every_bullet=True) == [PLAIN]
+
+    def test_move_within_the_file_passes(self):
+        # the caller adds the post-edit file to keep_text, so a moved line is kept
+        new = self._doc(PIN_B) + "## Recent State (2026-10-23)\n" + PIN_A + "\n"
+        assert pin_removals(self._doc(PIN_A, PIN_B), self._doc(PIN_B), new) == []
+
+    def test_partial_archive_reports_only_the_unarchived_one(self):
+        archive = PIN_A + "\n"
+        assert pin_removals(self._doc(PIN_A, PIN_B), self._doc(), archive) == [PIN_B]
+
+    def test_rewrite_plus_delete_counts_the_net_loss(self):
+        # one bullet rewritten, one deleted: removed = 2 lines, deficit = 1, 0 kept
+        rewritten = PIN_A.replace("detail a", "new detail")
+        assert pin_removals(self._doc(PIN_A, PIN_B), self._doc(rewritten), "") != []
+
+    def test_short_generic_headline_is_not_an_identity(self):
+        short = "- 📌 **LIVE** one specific fact → project/x.md"
+        assert pin_removals(self._doc(short), self._doc(), "**LIVE** elsewhere") == [short]

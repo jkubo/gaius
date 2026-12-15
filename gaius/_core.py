@@ -28,6 +28,12 @@ Commands:
   s3-retire   Scan session JSONLs from S3/rclone remote for a given agent
   harvest     Scan cold Gemini CLI sessions (.json), stage events for review
   inject      Inject ranked corpus entries into context (--budget N tokens, default 2000, --skills-budget N, --landscape DOMAIN)
+  explain     Inspect a recorded corpus selection and linked hook delivery
+  domains     Suggest domain branches and review search balance
+  monitor     Check local performance, code growth and delivery trends
+  doctor      Report recent delivery, timing and evidence coverage
+  rankd       Run or inspect the optional local rank worker
+  search      Search active facts using a read-only connection
   landscape   Run live landscape commands for a domain (cached by TTL)
   skills      List all skills with domain/trigger/gate/line-count
   index       Parse JSONL, build domain index, write deltas and corpus
@@ -521,6 +527,11 @@ def cmd_migrate(args):
 # Legacy format: ~/.claude/commands/<name>.md (kept for backwards compat)
 CLAUDE_SKILLS_DIR = Path.home() / ".claude" / "skills"
 CLAUDE_COMMANDS_DIR = Path.home() / ".claude" / "commands"
+# Antigravity/agy global discovery (docs: ~/.gemini/config/skills/<name>/SKILL.md)
+AGY_SKILLS_DIR = Path.home() / ".gemini" / "config" / "skills"
+CODEX_SKILLS_DIR = Path.home() / ".agents" / "skills"
+CODEX_COMPAT_SKILLS_DIR = Path.home() / ".codex" / "skills"
+CODEX_SKILL_SHIMS_DIR = SKILLS_DIR.parent / "skills-codex"
 
 # Frontmatter keys the wired copy must NOT carry. `paths:` makes Claude Code treat
 # the skill as file-glob-conditional, so it drops out of the always-available Skill
@@ -795,6 +806,10 @@ def cmd_record(args):
 # back into _core before the older modules' own re-import lines execute.
 # Phase-A modules import moved symbols from their new homes directly, never
 # via _core; runtime-only deps go through lazy in-body `from gaius._core import`.
+from gaius.settings import (  # noqa: E402,F401  re-export (settings 2026-09-03)
+    load_settings, get_setting,
+)
+from gaius.ui import cmd_ui  # noqa: E402,F401  re-export (settings editor 2026-09-03)
 from gaius.embed import (  # noqa: E402,F401  re-export (embed split 2026-08-13)
     _get_embed_model, _embed_via_daemon, _embed_text, _embed_texts,
     _chunk_text, _EMBED_DIM, _EMBED_DAEMON_SOCK, cmd_embed,
@@ -819,16 +834,22 @@ from gaius.extract import (  # noqa: E402,F401  re-export (extract split 2026-08
 )
 from gaius.scoring import (  # noqa: E402,F401  re-export (scoring split 2026-08-13)
     DECAY_HALF_LIFE, CROSS_AGENT_MULTIPLIER, BOOTSTRAP_THRESHOLD, DOMAIN_STATS_FILE,
+    INFERENCE_HALF_LIFE, half_life_for, inference_urgency, staleness_decay,
     extract_quoted_phrases, quoted_phrase_boost, infra_entity_boost,
     compute_tfidf, decay_factor, estimate_tokens, compute_entry_tfidf_score,
     build_doc_freq, bm25_score, _build_bm25_doc_freq,
     load_domain_stats, save_domain_stats, update_domain_stats,
+    SEMANTIC_COSINE_FLOOR, below_semantic_floor, rank_hybrid_with_floor,
+)
+from gaius.memorybench_bridge import (  # noqa: E402,F401  re-export (memorybench bridge 2026-08-25)
+    cmd_memorybench,
 )
 from gaius.facts import (  # noqa: E402,F401  re-export (facts split 2026-08-13)
     init_db, _dedup_live_fact_keys, register_session,
     _find_semantic_duplicate, _store_embedding,
     _HEDGE_PATTERNS, _OBSERVED_PATTERNS, _HARDWARE_STATE_DOMAINS,
-    _score_confidence, _CONTRADICTION_STOP_WORDS, _OPERATIONAL_NEGATION,
+    _score_confidence, _score_inference, _INFERENCE_MARKER,
+    _CONTRADICTION_STOP_WORDS, _OPERATIONAL_NEGATION,
     _check_contradiction, upsert_fact, _upsert_distillations,
 )
 from gaius.review import (  # noqa: E402,F401  re-export (review split 2026-08-13)
@@ -853,7 +874,7 @@ from gaius.skills import (  # noqa: E402,F401  re-export (skills split 2026-08-1
     SKILL_STALE_DAYS, SKILL_PATH_WEIGHT, get_skill_git_date, load_skills,
     _skill_path_match, _glob_specificity, compute_skill_score, cmd_skills,
     STUB_STRIP_FM_KEYS, _strip_frontmatter_key, _stub_content, cmd_commands,
-    cmd_scaffold_skill,
+    _agy_stub_content, _is_ingredient_skill, cmd_scaffold_skill,
     _SUGGEST_DISMISSED_PATH, _load_dismissed, _save_dismissed,
     cmd_suggest, _generate_skill_draft,
 )
@@ -886,6 +907,10 @@ from gaius.kg import (  # noqa: E402,F401  re-export (kg split 2026-06-28)
     _RELATION_PATTERNS, extract_entities, extract_relations, upsert_entity,
     add_triple, invalidate_triple, kg_index_fact, cmd_kg,
     add_cooccurrence, refresh_entity_domains, cmd_kg_export_links,
+    entity_expand_facts,
+    LLM_EXTRACT_SOURCE, llm_extract_index_fact, extract_relations_via_llm,
+    cmd_kg_llm_extract,
+    cmd_kg_export_graph,
 )
 
 from gaius.raft import (  # noqa: E402,F401  re-export (raft split 2026-07-01)
@@ -921,7 +946,12 @@ from gaius.interp import (  # noqa: E402,F401  curated behaviour case studies (2
 
 from gaius.corpus_audit import (  # noqa: E402,F401  re-export (corpus_audit split 2026-07-01)
     REPETITION_THRESHOLD, CONTRADICTION_ENFORCE_MIN_CC, repetition_candidates,
-    corpus_audit_stats, enforce_demote, route_suggest, cmd_corpus_audit, cmd_route_suggest,
+    corpus_audit_stats, enforce_demote, enforce_training_excluded, route_suggest,
+    cmd_corpus_audit, cmd_route_suggest,
+)
+
+from gaius.corpus_export import (  # noqa: E402,F401  re-export (facts→alpaca jsonl 2026-09-18)
+    EXPORT_COLUMNS, export_facts, write_alpaca_jsonl, cmd_corpus_export,
 )
 
 from gaius.reconcile import (  # noqa: E402,F401  re-export (reconcile split 2026-07-01)
@@ -967,6 +997,11 @@ from gaius.concord import (  # noqa: E402,F401  re-export (cross-session coordin
 # `"spin" in COMMANDS` was False, i.e. a v0.2 feature no user could invoke.
 from gaius.baton import cmd_baton  # noqa: E402,F401  tombstone (2026-08-18) — HITL verb is spin
 from gaius.spin import cmd_spin  # noqa: E402,F401  re-export (HITL context-spin, 2026-08-15)
+# Read-only claim verifier: re-runs `gate: verify:` predicates so a corpus ✅ is a test, not a
+# stamp. Additive — writes nothing. specs/memory-render-budget.md Phase 1 (mnemos #276).
+from gaius.memcheck import cmd_memory  # noqa: E402,F401  re-export (memory claim check, 2026-09-11)
+# Daily/weekly release notes from every merge on the configured forges, all agents alike.
+from gaius.releases import cmd_releases  # noqa: E402,F401  re-export (release notes, 2026-09-29)
 
 
 def cmd_completion(args):
@@ -1064,7 +1099,31 @@ compdef _gaius gaius
         return
 
 
+from gaius.doctor import cmd_doctor  # noqa: E402
+from gaius.search import cmd_search  # noqa: E402
+
+
+from gaius.traces import cmd_explain  # noqa: E402
+from gaius.rankd import cmd_rankd  # noqa: E402
+
+
+def cmd_monitor(args):
+    from gaius.monitor import cmd_monitor as run
+    return run(args)
+
+
+def cmd_domains(args):
+    from gaius.domain_advice import cmd_domains as run
+    return run(args)
+
+
 COMMANDS = {
+    "monitor":    cmd_monitor,
+    "domains":    cmd_domains,
+    "explain":    cmd_explain,
+    "rankd":      cmd_rankd,
+    "doctor":     cmd_doctor,
+    "search":     cmd_search,
     "init":       cmd_init,
     "scaffold-skill": cmd_scaffold_skill,
     "retire":     cmd_retire,
@@ -1081,6 +1140,7 @@ COMMANDS = {
     "defer":      cmd_defer,
     "agent-review": cmd_agent_review,
     "quiz":       cmd_quiz,
+    "memorybench": cmd_memorybench,
     "rescan":     cmd_rescan,
     "stats":      cmd_stats,
     "batch":      cmd_batch,
@@ -1101,6 +1161,8 @@ COMMANDS = {
     "commands":        cmd_commands,
     "landscape":       cmd_landscape,
     "recent-roll":     cmd_recent_roll,
+    "memory":          cmd_memory,
+    "releases":        cmd_releases,
     "embed":           cmd_embed,
     "kg":              cmd_kg,
     "decay":           cmd_decay,
@@ -1113,11 +1175,13 @@ COMMANDS = {
     "degradation":     cmd_degradation,
     "interp":          cmd_interp,
     "corpus-audit":    cmd_corpus_audit,
+    "corpus-export":   cmd_corpus_export,
     "route-suggest":   cmd_route_suggest,
     "reconcile":       cmd_reconcile,
     "concord":         cmd_concord,
     "baton":           cmd_baton,  # tombstone; HITL verb is spin
     "spin":            cmd_spin,
+    "ui":              cmd_ui,
     "completion":      cmd_completion,
 }
 
@@ -1205,14 +1269,10 @@ def main():
         EXTRA_SESSIONS_DIR = Path(os.environ["GAIUS_EXTRA_SESSIONS_DIR"])
     # else: keep EXTRA_SESSIONS_DIR as None (not set)
 
-    # `completion` emits a static script from the in-memory COMMANDS registry —
-    # no DB or session scan needed. Skip init_db() to keep it fast/side-effect-free.
-    if command == "completion":
-        _exit_from_handler(COMMANDS[command](cmd_argv))
-        return
-
-    # Ensure facts.db is initialized on every run
-    init_db()
+    # Search is read-only. Inject opens its own connection only when
+    # retrieval is needed, so startup can deliver skills without a migration.
+    if command not in {"completion", "doctor", "inject", "search", "rankd", "explain", "monitor", "domains"}:
+        init_db()
 
     _exit_from_handler(COMMANDS[command](cmd_argv))
 

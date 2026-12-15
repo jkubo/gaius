@@ -358,16 +358,145 @@ def _stub_content(skill: dict) -> str:
     return text.strip() + "\n"
 
 
+def _is_ingredient_skill(skill: dict) -> bool:
+    """Return true for recipe ingredients, even if older frontmatter fails YAML parse."""
+    if skill.get("fm", {}).get("kind") == "ingredient":
+        return True
+    text = skill.get("full_text", "")
+    if not text.startswith("---\n"):
+        return False
+    try:
+        header = text.split("---", 2)[1]
+    except IndexError:
+        return False
+    return re.search(r"(?m)^\s*kind:\s*ingredient\s*$", header) is not None
+
+
+def _remove_skill_dir_or_link(path: Path) -> bool:
+    if path.is_symlink():
+        path.unlink()
+        return True
+    if path.is_dir():
+        skill_md = path / "SKILL.md"
+        if skill_md.exists() or skill_md.is_symlink():
+            skill_md.unlink()
+        try:
+            path.rmdir()
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _same_inode(a: Path, b: Path) -> bool:
+    try:
+        a_stat = a.stat()
+        b_stat = b.stat()
+    except FileNotFoundError:
+        return False
+    return (a_stat.st_dev, a_stat.st_ino) == (b_stat.st_dev, b_stat.st_ino)
+
+
+def _codex_skill_dirs() -> list[Path]:
+    dirs = [_core.CODEX_SKILLS_DIR]
+    compat = getattr(_core, "CODEX_COMPAT_SKILLS_DIR", None)
+    if compat and Path(compat) not in dirs:
+        dirs.append(Path(compat))
+    return dirs
+
+
+def _display_name(name: str) -> str:
+    return " ".join(part.capitalize() for part in name.replace("_", "-").split("-") if part)
+
+
+def _raw_frontmatter_scalar(text: str, key: str) -> str:
+    if not text.startswith("---\n"):
+        return ""
+    try:
+        header = text.split("---", 2)[1]
+    except IndexError:
+        return ""
+    m = re.search(rf"(?m)^{re.escape(key)}:\s*(.*)$", header)
+    if not m:
+        return ""
+    return m.group(1).strip().strip("\"'")
+
+
+def _codex_openai_yaml_content(skill: dict) -> str:
+    name = skill["name"]
+    display_name = _display_name(name)
+    description = str(
+        skill.get("fm", {}).get("description")
+        or _raw_frontmatter_scalar(skill.get("full_text", ""), "description")
+        or display_name
+    ).strip()
+    description = re.sub(r"\s+", " ", description)
+    if len(description) > 180:
+        description = description[:177] + "..."
+    default_prompt = f"Use ${name} for this task."
+    return (
+        "interface:\n"
+        f"  display_name: {json.dumps(display_name, ensure_ascii=False)}\n"
+        f"  short_description: {json.dumps(description, ensure_ascii=False)}\n"
+        f"  default_prompt: {json.dumps(default_prompt, ensure_ascii=False)}\n"
+        "policy:\n"
+        "  allow_implicit_invocation: true\n"
+    )
+
+
+def _quote_yaml_colon_scalars(text: str) -> str:
+    """JSON-quote unquoted frontmatter scalars that contain `:` (agy Go YAML)."""
+    if not text.startswith("---"):
+        return text
+    rest = text[3:]
+    if rest.startswith("\n"):
+        rest = rest[1:]
+    end = rest.find("\n---")
+    if end < 0:
+        return text
+    fm, body = rest[:end], rest[end:]
+    out = []
+    for line in fm.splitlines(True):
+        m = re.match(r"^([A-Za-z0-9_-]+):[ \t]*(.*)$", line)
+        if not m:
+            out.append(line)
+            continue
+        key, raw = m.group(1), m.group(2)
+        val = raw.strip()
+        if (not val or val[0] in "\"'|>[{") or val.startswith((">-", ">|", "|-", "|+")):
+            out.append(line)
+            continue
+        if ":" in val:
+            out.append(f"{key}: {json.dumps(val, ensure_ascii=False)}\n")
+        else:
+            out.append(line)
+    return "---\n" + "".join(out) + body
+
+
+def _agy_stub_content(skill: dict) -> str:
+    """agy SKILL.md: source body, YAML-safe frontmatter. Do not edit; regenerate."""
+    text = _quote_yaml_colon_scalars(skill["full_text"])
+    if not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
 def cmd_commands(args):
-    """Sync skill files → ~/.claude/skills/ for Claude Code slash commands.
+    """Sync skill files → harness skill discovery dirs.
 
     By default syncs gate:mandate skills only. Use --all to include gate:reference.
-    Stubs are idempotent — only written if content changed or missing.
+    Claude stubs are idempotent regular files; agy stubs are YAML-safe files;
+    Codex stubs are symlinked folders whose SKILL.md is a hardlink to the
+    canonical source.
     Stale stubs (no matching skill) are removed with --prune.
     """
     parser = argparse.ArgumentParser(prog="gaius commands")
     parser.add_argument("--all", action="store_true",
                         help="Sync all skills, not just gate:mandate")
+    parser.add_argument("--agy", action="store_true",
+                        help="Also sync invocable skills into ~/.gemini/config/skills")
+    parser.add_argument("--codex", action="store_true",
+                        help="Also sync invocable skills into Codex skill folders")
     parser.add_argument("--prune", action="store_true",
                         help="Remove stubs whose skill file no longer exists")
     parser.add_argument("--dry-run", action="store_true",
@@ -382,49 +511,120 @@ def cmd_commands(args):
     skip = {"base", "verification-gate"}
     skills = [s for s in skills if s["name"] not in skip]
 
+    # Ingredients are reusable modules read by recipes, not top-level skill entries.
+    skills = [s for s in skills if not _is_ingredient_skill(s)]
+
     # Soft-hide: skills with `hidden: true` frontmatter are never synced as
     # slash-command stubs (they still rank/inject via compute_skill_score).
     skills = [s for s in skills if not s.get("hidden")]
 
     _core.CLAUDE_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+    if parsed.agy:
+        _core.AGY_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+    if parsed.codex:
+        _core.CODEX_SKILL_SHIMS_DIR.mkdir(parents=True, exist_ok=True)
+        for codex_root in _codex_skill_dirs():
+            codex_root.mkdir(parents=True, exist_ok=True)
 
     wrote = 0
-    skipped = 0
     unchanged = 0
 
     for s in skills:
-        skill_dir = _core.CLAUDE_SKILLS_DIR / s["name"]
-        stub_path = skill_dir / "SKILL.md"
+        claude_dir = _core.CLAUDE_SKILLS_DIR / s["name"]
+        claude_stub = claude_dir / "SKILL.md"
 
         # Inline the whole skill file so Claude Code gets the content directly.
-        stub_content = _stub_content(s)
+        claude_content = _stub_content(s)
 
         # A symlinked wired copy points back at the source skill file, so both the
         # read below and write_text() would follow it — comparing against (and then
         # CLOBBERING) the source file in the skills source dir. Replace the link instead.
-        linked = stub_path.is_symlink()
-        existed = stub_path.exists() and not linked
-        if existed and stub_path.read_text() == stub_content:
+        linked = claude_stub.is_symlink()
+        existed = claude_stub.exists() and not linked
+        if existed and claude_stub.read_text() == claude_content:
             unchanged += 1
-            continue
-
-        if parsed.dry_run:
+        elif parsed.dry_run:
             action = "relink" if linked else ("update" if existed else "create")
             print(f"  {action}: {s['name']}/SKILL.md")
             wrote += 1
-            continue
+        else:
+            claude_dir.mkdir(parents=True, exist_ok=True)
+            if linked:
+                claude_stub.unlink()
+            claude_stub.write_text(claude_content)
+            wrote += 1
+            print(f"  {'relinked' if linked else 'updated' if existed else 'created'}: /{s['name']}")
 
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        if linked:
-            stub_path.unlink()
-        stub_path.write_text(stub_content)
-        wrote += 1
-        print(f"  {'relinked' if linked else 'updated' if existed else 'created'}: /{s['name']}")
+        if parsed.agy:
+            agy_dir = _core.AGY_SKILLS_DIR / s["name"]
+            agy_stub = agy_dir / "SKILL.md"
+            agy_content = _agy_stub_content(s)
+            agy_linked = agy_stub.is_symlink()
+            agy_existed = agy_stub.exists() and not agy_linked
+            if agy_existed and agy_stub.read_text() == agy_content:
+                unchanged += 1
+            elif parsed.dry_run:
+                action = "relink" if agy_linked else ("update" if agy_existed else "create")
+                print(f"  agy {action}: {s['name']}/SKILL.md")
+                wrote += 1
+            else:
+                agy_dir.mkdir(parents=True, exist_ok=True)
+                if agy_linked or agy_existed:
+                    agy_stub.unlink()
+                agy_stub.write_text(agy_content)
+                wrote += 1
+                print(f"  agy {'relinked' if agy_linked else 'updated' if agy_existed else 'created'}: /{s['name']}")
+
+        if parsed.codex:
+            shim_dir = _core.CODEX_SKILL_SHIMS_DIR / s["name"]
+            shim_stub = shim_dir / "SKILL.md"
+            metadata_path = shim_dir / "agents" / "openai.yaml"
+            metadata_content = _codex_openai_yaml_content(s)
+            target = s["path"]
+
+            shim_ok = shim_stub.is_file() and not shim_stub.is_symlink() and _same_inode(shim_stub, target)
+            metadata_ok = metadata_path.exists() and metadata_path.read_text() == metadata_content
+            dir_results = []
+            for codex_root in _codex_skill_dirs():
+                codex_dir = codex_root / s["name"]
+                dir_ok = codex_dir.is_symlink() and codex_dir.resolve() == shim_dir.resolve()
+                dir_results.append((codex_dir, dir_ok))
+
+            if shim_ok and metadata_ok and all(ok for _, ok in dir_results):
+                unchanged += len(dir_results)
+                continue
+
+            if parsed.dry_run:
+                if not shim_ok:
+                    print(f"  codex shim: {s['name']}/SKILL.md")
+                if not metadata_ok:
+                    print(f"  codex metadata: {s['name']}/agents/openai.yaml")
+                for codex_dir, ok in dir_results:
+                    if not ok:
+                        print(f"  codex folder: {codex_dir}")
+                wrote += int(not shim_ok) + int(not metadata_ok) + len([1 for _, ok in dir_results if not ok])
+                continue
+
+            shim_dir.mkdir(parents=True, exist_ok=True)
+            if shim_stub.exists() or shim_stub.is_symlink():
+                shim_stub.unlink()
+            os.link(target, shim_stub)
+            metadata_path.parent.mkdir(parents=True, exist_ok=True)
+            if not metadata_ok:
+                metadata_path.write_text(metadata_content)
+            for codex_dir, ok in dir_results:
+                if ok:
+                    unchanged += 1
+                    continue
+                _remove_skill_dir_or_link(codex_dir)
+                codex_dir.symlink_to(shim_dir, target_is_directory=True)
+                wrote += 1
+                print(f"  codex linked: /{s['name']} -> {shim_dir}")
 
     # Prune stale stubs
     pruned = 0
     if parsed.prune:
-        skill_names = {s["name"] for s in load_skills() if not s.get("hidden")}
+        skill_names = {s["name"] for s in skills}
         # Prune modern format (skip symlinks — belong to other tools)
         if _core.CLAUDE_SKILLS_DIR.is_dir():
             for d in _core.CLAUDE_SKILLS_DIR.iterdir():
@@ -447,7 +647,29 @@ def cmd_commands(args):
                     stub.unlink()
                     print(f"  pruned legacy: /{stub.stem}")
                 pruned += 1
-                pruned += 1
+        if parsed.agy and _core.AGY_SKILLS_DIR.is_dir():
+            for d in _core.AGY_SKILLS_DIR.iterdir():
+                if d.is_dir() and not d.is_symlink() and d.name not in skill_names:
+                    skill_md = d / "SKILL.md"
+                    if skill_md.exists() or skill_md.is_symlink():
+                        if parsed.dry_run:
+                            print(f"  agy prune: {d.name}/SKILL.md")
+                        else:
+                            skill_md.unlink()
+                            d.rmdir()
+                            print(f"  agy pruned: /{d.name}")
+                        pruned += 1
+        if parsed.codex:
+            for codex_root in [*_codex_skill_dirs(), _core.CODEX_SKILL_SHIMS_DIR]:
+                if not codex_root.is_dir():
+                    continue
+                for d in codex_root.iterdir():
+                    if d.name not in skill_names:
+                        if parsed.dry_run:
+                            print(f"  codex prune: {d}")
+                        elif _remove_skill_dir_or_link(d):
+                            print(f"  codex pruned: {d}")
+                        pruned += 1
 
     total = wrote + unchanged
     parts = [f"{total} skill(s)"]

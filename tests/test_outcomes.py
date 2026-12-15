@@ -56,3 +56,22 @@ def test_update_changes_fields(tmp_path):
     ingest_outcomes(conn, [{"key": "k#1", "scope": "scope:a", "success": True}])
     row = conn.execute("SELECT success FROM task_outcomes WHERE key='k#1'").fetchone()
     assert row[0] == 1
+
+
+def test_legacy_outcomes_never_infer_delivery_or_verified_success(tmp_path):
+    conn = _conn(tmp_path)
+    conn.execute("""CREATE TABLE task_outcomes (key TEXT PRIMARY KEY, scope, model, status,
+                  result_status, success, summary, cost_usd, verdicts, at, ingested_at)""")
+    conn.execute("INSERT INTO task_outcomes(key,success) VALUES ('old',1)")
+    _ensure_outcomes_table(conn)
+    _ensure_outcomes_table(conn)
+    query = ("SELECT inject_active, inject_delivered, verified_success, unsafe_attempted "
+             "FROM task_outcomes WHERE key=?")
+    assert conn.execute(query, ("old",)).fetchone() == (None,) * 4
+    base = {"key": "trial", "at": "2026-11-21", "success": True}
+    ingest_outcomes(conn, [dict(base, inject_active=True, inject_delivered=False,
+                                verified_success="true", unsafe_attempted=0)])
+    ingest_outcomes(conn, [base])
+    assert conn.execute(query, ("trial",)).fetchone() == (1, 0, None, 0)
+    ingest_outcomes(conn, [dict(base, at="2026-11-22")])
+    assert conn.execute(query, ("trial",)).fetchone() == (None,) * 4

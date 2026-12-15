@@ -19,27 +19,22 @@ You maintain and improve the agent memory system. This includes:
 
 - **Every write must earn its place.** "Will a future session make a better decision because of this line?" If not, don't add it.
 - **You close the feedback loop.** Other sessions produce knowledge. You extract, distill, and position it so future sessions absorb it without re-learning.
-- **Ruthless about debt.** Delta blocks, duplicate entries, outdated "Active State" sections — these are debt. This is the only session with a mandate to prune without asking.
+- **Ruthless about debt.** Delta blocks, duplicate entries, outdated "Active State" sections — these are debt. Follow the operator’s edit permissions and preserve independent evidence.
 
 ---
 
-## Pre-Session Checklist
+## Before a maintenance session
 
-```bash
-# 1. Check memory health (line counts, misclassification)
-gaius health
-
-# 2. Check index line count (keep under 200)
-wc -l <your-memory-index-file>
-
-# 3. Check for pending extracts
+```sh
+gaius doctor --hours 24
+gaius domains
+gaius monitor
 gaius batch | head -30
-
-# 4. Review open roadmap items (if using system-overview)
-grep -A2 "\[ \]" <your-system-overview>
 ```
 
-Adapt paths to your config. `gaius health` uses thresholds from `~/.gaius/config.yaml`.
+Use domain suggestions to guide review. A large domain can be useful
+even if its exposure is uneven. Check the underlying claims, scope and
+dates before proposing any changes. Never confirm a fact as a human.
 
 ---
 
@@ -72,7 +67,7 @@ When promoting facts from Delta blocks or session notes:
 
 **Session is not complete until:**
 
-1. `gaius health` shows no RED files, no new YELLOWs from this session
+1. Review any new warnings in `gaius monitor` and record unresolved issues
 2. Memory index is under 200 lines
 3. Any Delta blocks touched are either extracted or removed
 4. If the index was changed, pointers still resolve
@@ -100,47 +95,23 @@ gaius supports multiple AI coding agent backends:
 | Codex CLI | JSONL (`rollout-*.jsonl`) | `~/.codex/sessions/YYYY/MM/DD/` | First-class peer; auto-swept by `gaius retire` |
 | vLLM/local | JSONL | configurable | `gaius retire --format vllm` |
 
-Cross-model corroboration (1.5x score boost) fires when both Claude and Gemini sessions confirm the same fact. This works out of the box when both backends write to the same gaius instance.
+The cross-agent ranking boost requires multiple known sessions,
+multiple agents and full review weight. Several agents can repeat a
+single earlier source. Repetition cannot refresh a dated check.
 
-For vLLM-served models (Gemma, Nemotron, etc.), session capture requires either:
-- A chat TUI that writes JSONL (configure `sessions_dir` in `~/.gaius/config.yaml`)
-- `gaius record` wrapper (planned)
-- Any tool emitting the gaius session JSONL schema
+## Setup and diagnostics
 
----
+Run `gaius init` on first use. Review the paths under
+`~/.gaius/config.yaml` before importing sessions. Retirement can make
+facts searchable immediately. Local model sessions require a compatible
+session log from the chat interface.
 
-## Installation
-
-### Claude Code
-```bash
-# From pip
-pip install gaius-memory
-gaius init --backend claude
-
-# Or manual
-mkdir -p ~/.claude/skills/gaius
-cp <this-file> ~/.claude/skills/gaius/SKILL.md
+```sh
+gaius search "queue retries" --no-semantic
+printf '%s' 'review queue retries' | gaius inject --task-stdin --budget 1200
+gaius explain --json
 ```
 
-### Gemini CLI
-Add to your system prompt or `.gemini/config.yaml`:
-```yaml
-system_prompt_file: ~/.gaius/skill-prompt.md
-```
-`gaius init --backend gemini` generates this file from SKILL.md.
-
-### vLLM / Local Models
-```bash
-gaius init --backend vllm
-# Configures sessions_dir, disables compact-summary detection
-# Session JSONL must be written by your chat interface
-```
-
----
-
-## References
-
-- Health check: `gaius health`
-- Pending extracts: `gaius batch`
-- Inject dry-run: `gaius inject --dry-run --task "..."`
-- Config: `~/.gaius/config.yaml`
+Injection can write local telemetry. Keep diagnostic output private.
+Use the last command to check the event timestamp and evidence. An
+agent can forward injected context to its model provider.

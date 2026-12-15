@@ -53,6 +53,18 @@ gaius concord finding list [--status open]
 gaius concord finding review <id-prefix> --status confirmed   # or refuted|reviewing
 ```
 
+> 🔴 **`--summary` is truncated to 280 chars at write, silently.** `SUMMARY_LIMIT = 280`
+> (`concord.py:50`, matching `concordSummaryLimit` in concord.go) is applied as
+> `ns.summary[:SUMMARY_LIMIT]` at the INSERT (`:684`) and again on the remote-pull path
+> (`:1100`). There is no warning, no error, and the command exits 0 — so an over-long finding
+> looks like it posted cleanly. **Front-load the payload.**
+>
+> ```bash
+> sqlite3 ~/.gaius/concord.db \
+>   "SELECT length(summary) L, COUNT(*) FROM findings GROUP BY L ORDER BY L DESC LIMIT 3"
+> #   280|857   ← 857 rows truncated; the spike at exactly 280 is the signature
+> ```
+
 A discovery one session makes is published for all siblings, and any sibling can
 adversarially review it (`open → reviewing → confirmed/refuted`). This is the
 max-rigor loop across sessions: one session finds, another verifies.
@@ -63,12 +75,17 @@ max-rigor loop across sessions: one session finds, another verifies.
 gaius concord task add "verify backups" --detail "check last 3 snapshots" --resource svc:backup
 gaius concord task list | next
 gaius concord task take [ID]        # atomic — exactly one winner per task
-gaius concord task done ID
+gaius concord task done ID [--evidence E]
+gaius concord task drop ID          # board: cancelled, dependents stay blocked
+gaius concord task accept ID --accept-pr OWNER/REPO#N   # mirror it on the verified-tasks board
 ```
 
 An incident commander (or you) seeds the pool once; each new terminal takes the next
 task atomically. Tasks taken by a session whose pid has died are reclaimed to the pool
-automatically.
+automatically. For tasks on the board, the prompt and tool hooks start a detached
+`task board-sync` at most once a minute per session, sooner when a board call is queued.
+That sync renews the session's board leases and retries the queued calls. The hooks
+themselves never wait on the board.
 
 ### 4. Roster — who is alive
 
@@ -157,9 +174,80 @@ handed-off work.
 > terminal). Saturation is surfaced instead by the `gaius-statusline` context-band bar
 > (🟢→🟡→🟠→🔴), which appends `⚑ baton` at ORANGE/RED.
 
+### 7. Mail—message any live session, on any harness
+
+```bash
+gaius concord msg send ansible-16 "your PR reverts #772—rebase first"   # roster name
+gaius concord msg send 01a0d32d "lint is fixed, re-run"                   # session-id prefix (≥6)
+gaius concord msg send '*' "freezing subsystem:drbd for 20m"              # every live session
+gaius concord msg send '*' "STOP: etcd is wedged" --urgent                # may refuse sibling Stops
+gaius concord msg read               # print unread bodies and mark them read (the pull)
+gaius concord msg inbox [--all]      # peek; marks nothing
+gaius concord msg sent               # per-recipient receipts: who got it, when, at which boundary
+```
+
+**Hooks deliver a NOTICE, never the body.** Sender, harness, count, ids, urgent flag, and
+"read with `gaius concord msg read`". The body reaches a model only as the output of a
+`msg read` the agent chose to run. This is the 2026-07-21 cross-session-awareness protocol
+(`specs/cross-session-awareness-protocol.md`): mid-flight delivery is for awareness-class,
+structured, non-directive deltas only; peer prose mid-flight is out, after the RDS incident
+(a peer-written note acted on without validation). J chose this shape 2026-09-27 over
+superseding that line.
+
+Addresses come from the roster, so a Claude, Codex or Grok session is reached the same way
+(Claude's own `SendMessage` only ever reached other Claude sessions). An ambiguous or dead
+address is **refused**, never guessed.
+
+**Delivery is at hook boundaries, and "realtime" means the next one.** No agent can ingest
+anything mid-generation, so there is no socket (the 2026-07-28 decision still holds: a push
+transport only moves the wait). What each boundary does:
+
+| Recipient is… | Lands at | Via |
+|---|---|---|
+| working | its next tool call—**bypasses** the 45s delta rate limit | PostToolUse `gaius-concord-delta` |
+| finishing a turn | before it goes idle: the Stop is **refused** with the mail as the reason | Stop `gaius-concord-inbox` |
+| prompted by its operator | its first tool call, or its Stop, in the new turn | the two rows above |
+| parked, nobody typing | **nothing fires**—there is no wake path yet | n/a |
+
+Mail moves only when a hook passes `--boundary` (`tool` or `stop`). Callers that predate
+mail (`gaius-inject-prompt`, `gaius-inject-grok`, an old installed delta hook) call
+`brief` without one and take nothing, because some of them print where no model reads
+(Grok discards UserPromptSubmit stdout). `_deliver_now(boundary, direct, urgent)` is the policy: direct and `--urgent` mail may refuse
+a Stop; a plain broadcast waits for the next tool call or prompt, because every refused Stop
+buys a whole extra turn and `'*'` multiplies that by every live session. Withheld mail is
+re-rung, never dropped. A Stop forced by a Stop hook (`stop_hook_active`) is never refused
+again, so two agents mailing each other cannot volley forever.
+
+Mechanics: the DB is the truth; per-session `/tmp` state is keyed on the FULL session id
+(Grok and Codex ids are UUIDv7, and their first 8 hex chars collide for ~65s); a **doorbell file** (`~/.gaius/concord-mail/<sid>`, `_all`
+for broadcasts) lets hooks skip SQLite on the tool calls with no mail. Receipts (notified, then read)
+commit only after the text is printed (at-least-once). The mail phase waits at most 1.5s for
+the write lock, below the hooks' 4s kill; any failure re-rings the doorbell and is logged to
+`~/.gaius/logs/concord-mail.log`, so a busy DB delays a notice and never strands it. Broadcasts are news for an hour; undelivered
+direct mail expires after a day. Mail is local to this box (`sync` does not carry it).
+
+**Codex identity.** Codex exports no session env to its tool shells and its registry rows
+carry no pid, so its CLI calls used to land as anonymous `shell-<ppid>`. Its PostToolUse hook
+now records `codex-pid → session-id` (`~/.gaius/concord-pids/`) and `_self_session` walks the
+caller's ancestry to it, so mail sent from Codex has a return address. Identity follows the NEAREST harness process
+above the caller: a Codex launched from Claude's Bash inherits `CLAUDE_CODE_SESSION_ID`, and
+must not send as its parent. Before its first completed tool call a Codex session is
+anonymous (`shell-<ppid>`), and `msg send` says so.
+
 ---
 
 ## Hook wiring (optional, recommended)
+
+> 🔴 **Hook OUTPUT shape decides whether anything is delivered.** Plain stdout reaches the
+> model only from **SessionStart** and **UserPromptSubmit**. From **PostToolUse**, Claude
+> records plain stdout as a `hook_success` attachment (transcript view) and **never shows it
+> to the model**; Grok requires JSON too. Emit
+> `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"…"}}`, and for
+> **Stop** `{"decision":"block","reason":"…"}` (`gaius_hook_envelope.context_output` /
+> `stop_block_output`). Verified 2026-09-27 by probe: `gaius-concord-delta` had printed plain
+> stdout since 2026-07-28, so every mid-loop delta was recorded, **consumed** (it advances
+> the shared cursor), and never seen. A test that asserts a stamp file appeared cannot catch
+> this—assert on what the harness reads.
 
 concord is fully usable as a bare CLI, but it shines wired into session hooks. All hook
 integration should be gated on a **kill-switch flag file** so you can disable the whole
@@ -202,6 +290,16 @@ if [[ -f "$HOME/.gaius/concord-hooks-enabled" ]]; then
     DELTA=$(timeout 4 gaius concord brief --scope prompt --session "$SESSION_ID" 2>/dev/null)
 fi
 ```
+
+**PostToolUse (all tools)**—`hooks/gaius-concord-delta`: the same delta mid-loop, rate
+limited to once per 45s per session, plus mail whenever that session's doorbell rang. Shared
+cursor with the prompt hook, so a delta is delivered by whichever boundary fires first.
+Wired for Claude (`settings.json`, matcher `*`), Grok (`grok-hooks.gaius-concord-delta.json`)
+and Codex (`~/.codex/hooks.json`, trusted by the operator in Codex).
+
+**Stop**—`hooks/gaius-concord-inbox`: refuses the stop while mail the policy allows at
+`stop` is unread; the reason is the notice plus "run `gaius concord msg read`". Stat-only
+when no doorbell rang. Same three harnesses.
 
 **PreToolUse (warn-only)** — if a session is about to run a mutating command on a
 resource another live session has claimed, surface a warning. Query the DB directly
@@ -246,7 +344,8 @@ Deliberate non-features, learned the hard way:
 
 ## Storage
 
-One SQLite file, WAL mode: `~/.gaius/concord.db` (override: `GAIUS_CONCORD_DB`).
+One SQLite file, WAL mode: `~/.gaius/concord.db` (override: `GAIUS_CONCORD_DB`; any DB
+but the default is a sandbox and never reaches the cluster bus).
 Tables: `claims` (partial-unique on active resource), `findings`, `pool_tasks`,
 `session_cursors`. Sidecar by design — coordination churn never touches your fact
 corpus.

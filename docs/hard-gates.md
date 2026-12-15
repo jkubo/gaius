@@ -1,13 +1,10 @@
 # hard gates — safety rules that don't rely on recall
 
-A hard gate is a behavioral rule enforced by **mechanism, not retrieval luck**. Ordinary
-memory competes for context: it gets scored, ranked, capped — and sometimes loses. A safety
-rule that surfaces 80% of the time is not a safety rule; the one session it misses is the
-one that force-pushes over main. gaius marks a rule as a hard gate and changes how every
-shipped stage treats it: **selection is deterministic** (a triggered gate cannot lose its
-context slot to a higher-scoring generic fact), and **telemetry closes the loop** (did the
-gate fire, was it violated, has it gone stale). Blocking the tool call itself is a thin
-hook you wire into your agent harness — gaius ships the audit trail for it (last section).
+The plugin can prioritize instructions and report events. The three bundled
+hooks cannot veto an action. To block an operation, install an enforcing hook
+in your own harness and verify its behavior with an inert fixture. Check
+selection, actual delivery and enforcement independently. A rule can be
+selected and still be lost to a timeout or a context limit.
 
 A gate lives in one of two places:
 
@@ -58,8 +55,11 @@ Feedback scanning keys on the task text, so pass `--task`:
 gaius inject --task "clean out stale rows from the orders database"
 ```
 
-The plugin's per-prompt hook (`GAIUS_PROMPT_INJECT=1`) passes each prompt as `--task`
-automatically. `--budget` is optional (default 2000 tokens).
+The plugin's opt-in prompt hook (`GAIUS_PROMPT_INJECT=1`) sends the full prompt through
+`--task-stdin` so the prompt stays out of process listings. It skips prompts over
+65,536 characters whole. This requires a local
+CLI with `--task-stdin` support. An incompatible CLI triggers a warning and
+skips retrieval. The plugin defaults to 1200 tokens per prompt.
 
 ---
 
@@ -164,7 +164,12 @@ review loop surfaces —
 | `enforcement_bypass` | a blocked pattern proceeded anyway (e.g. indirect execution) |
 
 Log from your own tooling via `gaius.telemetry.log_enforcement_event(session_id,
-command_hash, check_name, result, message=...)`.
+command_hash, check_name, result, message=...)`. A hook that must not run your Python
+environment before it decides (a root-owned gate, say) appends one JSON line to
+`~/.gaius/spool/enforcement_events.jsonl` instead, keys = the table's columns, and
+`gaius.telemetry.ingest_enforcement_spool()` moves it into the table: on every `tool-event`
+call, before the summary/violation readers, and as `python3 -m gaius.telemetry
+ingest-enforcement`.
 
 ## Mechanical blocking — bring your own hook
 

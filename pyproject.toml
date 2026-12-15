@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gaius-memory"
-version = "0.2.0"
+version = "0.3.0"
 description = "Ops memory lifecycle manager for AI coding agents"
 readme = "README.md"
 license = "Apache-2.0"
@@ -42,6 +42,7 @@ dev = [
 
 [project.scripts]
 gaius = "gaius._core:main"
+gaius-hook = "gaius.hook_context:main"
 gaius-mcp = "gaius.mcp_server:main"
 
 [project.urls]
@@ -53,7 +54,7 @@ where = ["."]
 include = ["gaius*"]
 
 [tool.setuptools.package-data]
-gaius = ["presets/*.yaml", "skill/*.md"]
+gaius = ["presets/*.yaml", "skill/*.md", "static/*.js", "static/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

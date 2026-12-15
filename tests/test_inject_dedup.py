@@ -159,3 +159,23 @@ def test_empty_commit_still_advances_the_turn_counter():
         assert L._dedup_load(sid)["seq"] == 3
     finally:
         _clean(sid)
+
+
+def test_malformed_seen_entry_cannot_abort_an_unrelated_query(tmp_path, monkeypatch):
+    state = tmp_path / "dedup.json"
+    state.write_text(json.dumps({"seq": 5, "seen": {"corpus:broken": {}, "future": 8, "ok": 4}}))
+    monkeypatch.setattr(L, "_dedup_path", lambda sid: state)
+    assert L._dedup_load("session") == {"seq": 5, "seen": {"ok": 4}}
+
+
+def test_private_atomic_dedup_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "dedup"
+    original = tmp_path / "original"
+    original.write_text('{"seq":4,"seen":{"memory":2}}')
+    path.symlink_to(original)
+    monkeypatch.setattr(L, "_dedup_path", lambda sid: path)
+    assert not L._dedup_load("session")["seen"]
+    L._dedup_commit("session", {"seq": 3, "seen": {}}, ["corpus:abc"])
+    assert not path.is_symlink() and path.stat().st_mode & 0o777 == 0o600
+    assert L._dedup_load("session")["seen"] == {"corpus:abc": 3}
+    assert json.loads(original.read_text())["seq"] == 4

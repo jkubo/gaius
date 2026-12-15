@@ -391,6 +391,22 @@ class TestRecentStateAdvisory:
         p.write_text(self._doc(self.TERSE))
         assert mn.scan_recent_state_bullets(p) == []
 
+    def test_later_dated_section_and_utf8_bytes_are_checked(self, tmp_path):
+        p = tmp_path / "team-recent-state.md"
+        bullet = "- " + "界" * 205  # 205 characters, 615 UTF-8 bytes
+        p.write_text("## Recent State (2026-09-23)\n- short\n"
+                     "## Other\n- ignored\n"
+                     "## Recent State (2026-09-22)\n" + bullet + "\n")
+        assert mn.scan_recent_state_bullets(p) == [
+            (6, len(bullet.encode("utf-8")), len(bullet.encode("utf-8")),
+             bullet[:50])]
+
+    def test_health_reads_recent_state_include(self, tmp_path, capsys):
+        (tmp_path / "MEMORY.md").write_text("# index\n")
+        (tmp_path / "team-recent-state.md").write_text(self._doc(self.FAT))
+        mn.cmd_health(tmp_path, [])
+        assert "team-recent-state.md:" in capsys.readouterr().out
+
     def test_index_gloss_does_not_scan_recent_state(self, tmp_path):
         # the FAT bullet lives ONLY in Recent State — scan_index_gloss must ignore it
         p = tmp_path / "MEMORY.md"
@@ -408,6 +424,127 @@ class TestRecentStateAdvisory:
         (tmp_path / "MEMORY.md").write_text(self._doc(self.FAT))
         mn.cmd_health(tmp_path, [])
         assert "\033[31m\033[1mRED\033[0m" not in capsys.readouterr().out
+
+
+class TestIndexEntrySize:
+    """scan_index_entry_sizes — Gap-72. Flags troubleshooting/INDEX.md list items
+    over INDEX_ENTRY_WARN UTF-8 bytes. Advisory only: YELLOW, never the blocking
+    RED token, never porcelain. project/ and feedback/ are excluded by design
+    (hub/catalog rows; a 1400 B bar would flag the APP vertical every run)."""
+
+    FAT = "- [fat](fat.md) — " + ("verbose resolved status detail from a session note " * 40)
+    TERSE = "- [ok](ok.md) — one-line hook"
+
+    def _tree(self, tmp_path, body, *, project=None, feedback=None):
+        import re as _re
+        (tmp_path / "MEMORY.md").write_text("# index\n")
+        d = tmp_path / "troubleshooting"
+        d.mkdir()
+        (d / "INDEX.md").write_text(body)
+        for name in _re.findall(r"\]\(([A-Za-z0-9._-]+\.md)\)", body):
+            (d / name).write_text("# home\n")
+        if project is not None:
+            pd = tmp_path / "project"
+            pd.mkdir()
+            (pd / "INDEX.md").write_text(project)
+            for name in _re.findall(r"\]\(([A-Za-z0-9._-]+\.md)\)", project):
+                (pd / name).write_text("# x\n")
+        if feedback is not None:
+            fd = tmp_path / "feedback"
+            fd.mkdir()
+            (fd / "INDEX.md").write_text(feedback)
+            (fd / "feedback_k.md").write_text("# x\n")
+
+    def test_fat_troubleshooting_entry_flagged(self, tmp_path):
+        assert len(self.FAT.encode("utf-8")) > mn.INDEX_ENTRY_WARN
+        self._tree(tmp_path, self.FAT + "\n" + self.TERSE + "\n")
+        hits = mn.scan_index_entry_sizes(tmp_path)
+        assert len(hits) == 1
+        assert hits[0][1] > mn.INDEX_ENTRY_WARN
+        assert hits[0][0] == 1
+
+    def test_terse_troubleshooting_entry_passes(self, tmp_path):
+        self._tree(tmp_path, self.TERSE + "\n")
+        assert mn.scan_index_entry_sizes(tmp_path) == []
+
+    def test_headers_and_blockquotes_are_not_entries(self, tmp_path):
+        body = (
+            "# Troubleshooting\n"
+            "> a " + ("blockquote padding " * 80) + "\n"
+            "## Storage\n"
+            + self.TERSE + "\n"
+        )
+        self._tree(tmp_path, body)
+        assert mn.scan_index_entry_sizes(tmp_path) == []
+
+    def test_project_and_feedback_hubs_are_excluded(self, tmp_path):
+        # A 5 KB APP-shaped hub line and a 3 KB HARD-General catalog would both
+        # blow 1400 B. They must NOT flag — density is the job of those trees.
+        hub = ("- **APP**: " +
+               " | ".join(f"[project_{i} long gloss](p{i}.md) — shipped"
+                          for i in range(40)))
+        catalog = "**HARD — General**: " + ", ".join(
+            f"rule_{i}_with_a_descriptive_key" for i in range(200))
+        assert len(hub.encode("utf-8")) > mn.INDEX_ENTRY_WARN
+        assert len(catalog.encode("utf-8")) > mn.INDEX_ENTRY_WARN
+        self._tree(tmp_path, self.TERSE + "\n", project=hub + "\n",
+                   feedback=catalog + "\n")
+        assert mn.scan_index_entry_sizes(tmp_path) == []
+
+    def test_heaviest_first(self, tmp_path):
+        small = "- [a](a.md) — " + ("gloss " * 250)
+        big = "- [b](b.md) — " + ("gloss " * 400)
+        self._tree(tmp_path, small + "\n" + big + "\n")
+        hits = mn.scan_index_entry_sizes(tmp_path)
+        assert len(hits) == 2
+        assert hits[0][1] > hits[1][1]
+        assert hits[0][0] == 2  # the big line is second in the file
+
+    def test_counts_utf8_bytes_not_chars(self, tmp_path):
+        # 📌 is 4 UTF-8 bytes / 1 char. A line just over the byte bar via emoji
+        # must flag; char-count would miss it (the Gap 62 class).
+        pad = "x" * (mn.INDEX_ENTRY_WARN - 20)
+        line = f"- [e](e.md) — {pad} 📌📌📌📌📌"
+        assert len(line) <= mn.INDEX_ENTRY_WARN
+        assert len(line.encode("utf-8")) > mn.INDEX_ENTRY_WARN
+        self._tree(tmp_path, line + "\n")
+        hits = mn.scan_index_entry_sizes(tmp_path)
+        assert len(hits) == 1
+        assert hits[0][1] == len(line.encode("utf-8"))
+
+    def test_missing_index_is_silent(self, tmp_path):
+        (tmp_path / "MEMORY.md").write_text("# index\n")
+        assert mn.scan_index_entry_sizes(tmp_path) == []
+
+    def test_threshold_is_not_the_memory_bar(self, tmp_path):
+        # ⛔ a 600 B MEMORY.md bar would be wrong here. Pin the starting point.
+        assert mn.INDEX_ENTRY_WARN == 1400
+        assert mn.INDEX_ENTRY_WARN > mn.RECENT_STATE_BULLET_WARN
+        assert mn.INDEX_ENTRY_TREE == ("troubleshooting", "INDEX.md")
+
+    def test_cmd_health_surfaces_gap72(self, tmp_path, capsys):
+        self._tree(tmp_path, self.FAT + "\n")
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert "Gap-72" in out
+        assert "troubleshooting/INDEX.md" in out
+        assert "within threshold" not in out
+
+    def test_cmd_health_clean_index_no_gap72(self, tmp_path, capsys):
+        self._tree(tmp_path, self.TERSE + "\n")
+        mn.cmd_health(tmp_path, [])
+        assert "Gap-72" not in capsys.readouterr().out
+
+    def test_gap72_advisory_is_not_a_blocking_red_token(self, tmp_path, capsys):
+        self._tree(tmp_path, self.FAT + "\n")
+        mn.cmd_health(tmp_path, [])
+        assert "\033[31m\033[1mRED\033[0m" not in capsys.readouterr().out
+
+    def test_gap72_does_not_leak_into_porcelain(self, tmp_path, capsys):
+        self._tree(tmp_path, self.FAT + "\n")
+        rc = mn.cmd_health(tmp_path, ["--porcelain"])
+        assert rc == 0
+        assert capsys.readouterr().out == ""
 
 
 class TestPointerResolution:
@@ -459,6 +596,16 @@ class TestPointerResolution:
         root = self._doc(self._tree(tmp_path), "- fact → `project/project_nope.md`")
         assert self._kinds(mn.scan_pointer_resolution(root)) == \
             [("dangling", "project/project_nope.md")]
+
+    def test_recent_state_include_is_checked_by_default(self, tmp_path):
+        root = self._doc(self._tree(tmp_path), "- index remains valid")
+        (root / "team-recent-state.md").write_text(
+            "## Recent State (2026-09-23)\n"
+            "- claim → `project/project_missing.md`\n")
+        hits = mn.scan_pointer_resolution(root)
+        assert len(hits) == 1
+        assert hits[0][:4] == (
+            "team-recent-state.md", 2, "dangling", "project/project_missing.md")
 
     def test_slashed_path_gets_no_fallback_rescue(self, tmp_path):
         # domain/etcd.md does not exist; troubleshooting/etcd.md does. A literal
@@ -607,6 +754,58 @@ class TestPointerResolution:
                   "- c → `domain/services.md` §Scanner")
         mn.cmd_health(tmp_path, [])
         assert "\033[31m\033[1mRED\033[0m" not in capsys.readouterr().out
+
+    # ── Gap 69: the out-of-tree prose guard ──────────────────────────────────
+    # Every control here is asserted on BOTH branches. A guard that only silences
+    # is not tested — the deny branch is what makes it safe to keep the scanner.
+
+    @pytest.fixture
+    def _oot(self, monkeypatch):
+        """Pin the out-of-tree index so tests never walk the real $HOME."""
+        monkeypatch.setattr(mn, "_out_of_tree_md_names",
+                            lambda: frozenset({"Jay_Kubo_master-v10-STE100.md"}))
+
+    def test_tick_prose_naming_a_real_out_of_tree_doc_is_silent(self, tmp_path, _oot):
+        # ALLOW branch: the standing FP that motivated Gap 69.
+        root = self._doc(self._tree(tmp_path),
+                         "- fix `Jay_Kubo_master-v10-STE100.md` at the SOURCE")
+        assert mn.scan_pointer_resolution(root) == []
+
+    def test_tick_bare_basename_that_exists_NOWHERE_still_dangles(self, tmp_path, _oot):
+        # DENY branch: the guard must not become "bare basenames are exempt".
+        root = self._doc(self._tree(tmp_path), "- fact → `totally_absent_file.md`")
+        assert self._kinds(mn.scan_pointer_resolution(root)) == \
+            [("dangling", "totally_absent_file.md")]
+
+    def test_guard_never_rescues_a_slashed_target(self, tmp_path, monkeypatch):
+        # Even if the basename IS out-of-tree, a slashed path is real rot.
+        monkeypatch.setattr(mn, "_out_of_tree_md_names",
+                            lambda: frozenset({"project_nope.md"}))
+        root = self._doc(self._tree(tmp_path), "- fact → `project/project_nope.md`")
+        assert self._kinds(mn.scan_pointer_resolution(root)) == \
+            [("dangling", "project/project_nope.md")]
+
+    def test_guard_is_tick_only_md_link_stays_strict(self, tmp_path, _oot):
+        # RE_MD_LINK is a real pointer syntax — an explicit link to a missing
+        # file is rot no matter what exists elsewhere on the box.
+        root = self._doc(self._tree(tmp_path),
+                         "- see [master](Jay_Kubo_master-v10-STE100.md)")
+        assert self._kinds(mn.scan_pointer_resolution(root)) == \
+            [("dangling", "Jay_Kubo_master-v10-STE100.md")]
+
+    def test_guard_does_not_suppress_the_whole_line(self, tmp_path, _oot):
+        # A suppressed prose token must not mask a genuine dangling pointer
+        # sharing the line — the guard is per-pointer, not per-line.
+        root = self._doc(self._tree(tmp_path),
+                         "- fix `Jay_Kubo_master-v10-STE100.md`, see `project/gone.md`")
+        assert self._kinds(mn.scan_pointer_resolution(root)) == \
+            [("dangling", "project/gone.md")]
+
+    def test_out_of_tree_index_is_bounded(self):
+        # The bounds are the reason this is not an arbitrary filesystem probe.
+        assert mn._OOT_MAXDEPTH <= 3
+        assert mn._OOT_CAP <= 10000
+        assert "" not in mn._OOT_ROOTS and "/" not in mn._OOT_ROOTS
 
 
 class TestPointerContent:
@@ -1395,6 +1594,19 @@ class TestScanOverviewHeader:
         (root / "specs" / "system-overview.md").write_text(
             "# Map\n\n**Last updated**: " + header_body + "\n\nbody\n")
 
+    def test_checked_in_overview_header_is_monitored(self):
+        """A date inside the bold label silently bypassed the scanner in December."""
+        root = _REPO.parent
+        if not (root / "specs").is_dir():
+            pytest.skip("Standalone gaius checkout without the memory specs")
+        # A zero threshold distinguishes a short field from a missing one.
+        hits = mn.scan_overview_header(root, threshold=0)
+        assert hits, "Start the overview date with **Last updated**:"
+        with root.joinpath(*mn.OVERVIEW_HEADER_FILE).open() as overview:
+            next(overview)  # title
+            first_entry = next(i for i, line in enumerate(overview, 2) if line.strip())
+        assert hits[0][0] == first_entry, "The scanner must read the current date, not a snapshot"
+
     def test_fires_over_threshold(self, tmp_path):
         self._ov(tmp_path, "x" * 25000)
         hits = mn.scan_overview_header(tmp_path)
@@ -1682,3 +1894,330 @@ class TestPorcelainContract:
         plain = _re.sub(r"\x1b\[[0-9;]*m", "", out)
         return {ln.split()[0] for ln in plain.splitlines()
                 if ln.split() and ln.split()[-1] == "RED"}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Gap 78: @-included root files are byte-gated like MEMORY.md (mnemos #280)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestIncludeByteGate:
+    """team-recent-state.md / team-standing-gates.md are @-included from
+    ~/.claude/CLAUDE.md into EVERY session, whole, like MEMORY.md. As "other" they
+    were line-gated only (400/600): recent-state read GREEN at 21.3 KB in 64 lines
+    (2026-09-15) — Gap 51's shape one level up. Bodies use 100-char lines so bytes
+    are isolated from the line-count and runaway-line (>2000 char) checks."""
+
+    RED_TOKEN = "\033[31m\033[1mRED\033[0m"   # pre-commit greps this → blocks the commit
+
+    def _root(self, d, name, total_bytes, line_len=100):
+        line = "z" * (line_len - 1) + "\n"
+        (d / name).write_text(line * (total_bytes // line_len))
+
+    def test_include_set_and_pair_track_memory_md(self):
+        # A name SET, not a glob (root *.md also holds gotchas.md, 80KB+ by design),
+        # and the MEMORY.md pair — same "every session" budget tier.
+        assert mn.INCLUDE_FILES == {"team-recent-state.md", "team-standing-gates.md",
+                                    "team-app-gates.md", "team-feedback-rules.md"}
+        assert mn.BYTE_THRESHOLDS["include"] == (mn.MEMORY_BYTE_WARN, mn.MEMORY_BYTE_ERR)
+        assert mn.THRESHOLDS["include"] == mn.THRESHOLDS["other"]
+        assert "other" not in mn.BYTE_THRESHOLDS
+
+    def test_fat_include_file_green_on_lines_is_red_on_bytes(self, tmp_path, capsys):
+        # 250 lines (GREEN on lines) / 25KB — the recent-state shape, one step fatter.
+        self._root(tmp_path, "team-recent-state.md", mn.MEMORY_BYTE_ERR + 1024)
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert self.RED_TOKEN in out and "team-recent-state.md" in out
+
+    def test_same_bytes_in_a_plain_root_file_stay_green(self, tmp_path, capsys):
+        self._root(tmp_path, "gotchas.md", mn.MEMORY_BYTE_ERR + 1024)
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert self.RED_TOKEN not in out and "within threshold" in out
+
+    def test_include_file_under_warn_is_green(self, tmp_path, capsys):
+        self._root(tmp_path, "team-standing-gates.md", mn.MEMORY_BYTE_WARN - 1024)
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert self.RED_TOKEN not in out and "within threshold" in out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Gap 82: union-merge splice (Obsidian LiveSync "Concat both")
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _concat_both(a, b):
+    """What LiveSync's "Concat both" stores: every piece of a CHARACTER-level diff:
+    equal, deleted AND inserted, joined in diff order (plugin 0.25.79,
+    `diff.map(e => e[1]).join("")`)."""
+    import difflib
+    out = []
+    for t, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        out.append(a[i1:i2])
+        if t != "equal":
+            out.append(b[j1:j2])
+    return "".join(out)
+
+
+class TestUnionSpliceLines:
+    def test_verbatim_09_22_fusion_is_flagged(self):
+        # project_jdt_net_auth_posture.md, spliced 2026-09-22, repaired 09-29.
+        head = "---\n  modified: 2026-08-29T05:37:57.989Z\n---\n"
+        cur = "---\n  modified: 2026-08-29T05:37:57.98913T22:43:04.212Z\n---\n"
+        hits = mn.union_splice_lines(head, cur)
+        assert [h[0] for h in hits] == [2]
+
+    def test_simulated_concat_both_is_flagged(self):
+        a = "  modified: 2026-08-24T01:47:41.834Z"
+        b = "  modified: 2026-09-21T05:33:06.158Z"
+        fused = _concat_both(a, b)
+        assert fused != a and fused != b
+        assert mn.union_splice_lines(a + "\n", fused + "\n")
+
+    def test_identical_and_unrelated_lines_are_not_flagged(self):
+        head = "- one line that says something long enough\n"
+        assert mn.union_splice_lines(head, head) == []
+        assert mn.union_splice_lines(head, "- a completely different sentence here\n") == []
+
+    @pytest.mark.parametrize("old,new", [
+        # Verbatim legit edits from history (AGENTS.md @24465508, skills/fable.md @9e9ecb88).
+        # Both were false positives until the insert is SLID to its equivalent positions:
+        # the matcher aligns them as `Claude[us, Grok]us` / `investig[ation, … investig]ation`.
+        ("| `\"security\"` | Service, Operator | `observation`, `decision` re: security findings | No |",
+         "| `\"security\"` | Service, Operator, Helper | `observation`, `decision` re: security findings | No |"),
+        ("description: Maximum-rigor agent mode — Fable-grade discipline (tool rigor, "
+         "anti-laziness/verification, dynamic-workflow fan-out, planned decomposition, epistemic "
+         "honesty). The quality bar for team agents and high-stakes interactive work. Raises "
+         "rigor, not permissions.",
+         "description: Maximum-rigor agent mode — Fable-grade discipline (tool rigor, "
+         "anti-laziness/verification, sub-agent delegation for investigation, dynamic-workflow "
+         "fan-out, planned decomposition, epistemic honesty). The quality bar for team agents "
+         "and high-stakes interactive work. Raises rigor, not permissions."),
+        ("**Related:** [[system-overview]] · [[triage-quickref]]",
+         "**Related:** [[specs/system-overview]] · [[troubleshooting/triage-quickref]]"),
+        ("the gate reads foobar output here", "the gate reads foo bar output here"),
+        ("**Last updated**: 2026-09-28 (mnemos #291) old chain text",
+         "**Last updated**: 2026-09-29 (mnemos #292) new; 2026-09-28 (mnemos #291) old chain text"),
+        ("an ordinary line that grows", "an ordinary line that grows at the end"),
+        ("we recieve the event stream", "we receive the event stream"),          # a replace
+    ])
+    def test_legit_edits_are_not_flagged(self, old, new):
+        assert mn.union_splice_lines(old + "\n", new + "\n") == []
+
+    def test_last_updated_chain_line_is_skipped(self):
+        # The same mid-word shape on any other line IS a hit; the skip is what spares it.
+        old, new = "(mnemos #291) 2026-09-28 done", "(mnemos #291) 2026-09-298 done"
+        assert mn.union_splice_lines(old + "\n", new + "\n")
+        assert mn.union_splice_lines("**Last updated**: " + old + "\n",
+                                     "**Last updated**: " + new + "\n") == []
+
+    # The post-edit hook runs this scan on every tool call in the memory repo, so its cost
+    # is paid by every session. Both bounds are asserted on what reaches the expensive
+    # ratio pass (difflib.get_close_matches), not on wall time, so CI speed cannot flake them.
+    @staticmethod
+    def _record_ratio_pools(monkeypatch):
+        pools, real = [], mn.difflib.get_close_matches
+        def spy(word, possibilities, *a, **k):
+            pools.append(len(possibilities))
+            return real(word, possibilities, *a, **k)
+        monkeypatch.setattr(mn.difflib, "get_close_matches", spy)
+        return pools
+
+    def test_positional_window_bounds_a_large_hunk(self, monkeypatch):
+        # 600 new lines, each an old line plus a tail, so every old line IS a subsequence of
+        # every new line and the subsequence filter cannot help. Without the window each new
+        # line was ratio-matched against all 600 old lines (the 107 s re-bullet shape). A
+        # fused line keeps its slot, so the window still finds it.
+        pools = self._record_ratio_pools(monkeypatch)
+        old = ["- the fact numbered here is recorded for the index"] * 600
+        new = [f"{line} and more {i}" for i, line in enumerate(old)]
+        new[300] = old[300].replace("numbered", "numbXYered")
+        hits = mn.union_splice_lines("\n".join(old) + "\n", "\n".join(new) + "\n")
+        assert [(h[0], h[1]) for h in hits] == [(301, ["XY"])]
+        assert pools and max(pools) <= 17  # 2 * SPLICE_WINDOW + 1, as a literal so a
+        # widened window cannot widen the bound with it
+
+    def test_a_line_with_no_subsequence_candidate_skips_the_ratio_pass(self, monkeypatch):
+        # Index rows run to several KB. A row that lost characters cannot be a splice, so it
+        # must never reach the quadratic ratio and opcode passes. Single-line hunks, so the
+        # positional window cannot help.
+        pools = self._record_ratio_pools(monkeypatch)
+        old = [f"- row {i:03d} " + "".join(f"w{i}x{k} " for k in range(500)) for i in range(40)]
+        new = [line.replace("x1", "x") if i % 2 == 0 else line for i, line in enumerate(old)]
+        assert mn.union_splice_lines("\n".join(old) + "\n", "\n".join(new) + "\n") == []
+        assert pools == []
+
+
+class TestScanUnionSplices:
+    @staticmethod
+    def _git(d, *args):
+        import subprocess
+        subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@t.invalid",
+                        *args], check=True, capture_output=True)
+
+    def _repo(self, tmp_path, text):
+        self._git(tmp_path, "init", "-q")
+        (tmp_path / "a.md").write_text(text)
+        self._git(tmp_path, "add", "a.md")
+        self._git(tmp_path, "commit", "-q", "-m", "base")
+
+    def test_not_a_repo_is_empty_not_failed(self, tmp_path):
+        assert mn.scan_union_splices(tmp_path) == []
+
+    def test_clean_tree_is_empty(self, tmp_path):
+        self._repo(tmp_path, "  modified: 2026-08-29T05:37:57.989Z\n")
+        assert mn.scan_union_splices(tmp_path) == []
+
+    def test_spliced_worktree_file_is_reported(self, tmp_path, capsys):
+        self._repo(tmp_path, "  modified: 2026-08-29T05:37:57.989Z\n")
+        (tmp_path / "a.md").write_text("  modified: 2026-08-29T05:37:57.98913T22:43:04.212Z\n")
+        hits = mn.scan_union_splices(tmp_path)
+        assert [r for r, _ in hits] == ["a.md"]
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert "SPLICE signature" in out and "a.md:1" in out
+        assert "within threshold" not in out
+
+    def test_a_failed_scan_is_reported_not_silent(self, tmp_path, capsys, monkeypatch):
+        self._repo(tmp_path, "  modified: 2026-08-29T05:37:57.989Z\n")
+
+        def boom(*a, **k):
+            raise OSError("cat-file unavailable")
+        monkeypatch.setattr(mn.subprocess, "Popen", boom)
+        assert mn.scan_union_splices(tmp_path) is None
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert "DID NOT RUN" in out and "within threshold" not in out
+
+    def test_splice_is_advisory_never_porcelain(self, tmp_path):
+        self._repo(tmp_path, "  modified: 2026-08-29T05:37:57.989Z\n")
+        (tmp_path / "a.md").write_text("  modified: 2026-08-29T05:37:57.98913T22:43:04.212Z\n")
+        assert all("a.md" != row for row, _ in mn.blocking_findings(tmp_path))
+
+
+class TestScanPrStateClaims:
+    """scan_pr_state_claims (Gap 83) — lists every open/unmerged/draft/
+    must-not-merge PR claim in the injected files for re-verification. Each
+    negative case below is a false positive the history replay actually found."""
+
+    def _scan(self, tmp_path, text, name="team-recent-state.md"):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        return mn.scan_pr_state_claims(tmp_path)
+
+    def test_trailing_open_claim_listed_with_section_date(self, tmp_path):
+        hits = self._scan(tmp_path, "## Recent State (2026-09-21)\n"
+                                    "- canary fired from the branch, and **#755 is OPEN**\n")
+        assert hits == [("team-recent-state.md", 2, "#755", "OPEN", "2026-09-21")]
+
+    def test_leading_form_and_repo_prefix(self, tmp_path):
+        hits = self._scan(tmp_path, "- 200 ≠ delivered. OPEN: ansible#400 + x\n"
+                                    "- fix = draft `app-prototype#279` awaiting J\n",
+                          name="MEMORY.md")
+        assert [(r, s) for _, _, r, s, _ in hits] == [
+            ("ansible#400", "OPEN"), ("app-prototype#279", "draft")]
+
+    def test_pr_prefix_is_not_a_repo(self, tmp_path):
+        hits = self._scan(tmp_path, "- OPEN PR#114: TP telemetry reads still public\n")
+        assert [(r, s) for _, _, r, s, _ in hits] == [("#114", "OPEN")]
+
+    def test_must_not_merge_gate_listed(self, tmp_path):
+        hits = self._scan(tmp_path, "- **#449 must NOT merge** (CNI)\n",
+                          name="team-standing-gates.md")
+        assert [(r, s) for _, _, r, s, _ in hits] == [("#449", "must NOT merge")]
+
+    def test_closed_unmerged_is_not_an_open_claim(self, tmp_path):
+        # git log --grep cannot see this. A leading CLOSED must drop it;
+        # the later word "unmerged" must not win.
+        assert self._scan(tmp_path,
+                           "- **#449 CLOSED unmerged 2026-09-03 — do not reopen**\n",
+                           name="team-standing-gates.md") == []
+
+    def test_first_state_word_decides(self, tmp_path):
+        assert self._scan(tmp_path, "- Recurrence: #455 merged, never applied, OPEN\n") == []
+
+    def test_state_word_of_the_next_sentence_is_not_this_claim(self, tmp_path):
+        assert self._scan(tmp_path, "- early bird landed (PR #57). OPEN: DB backups\n") == []
+
+    def test_window_ends_at_sentence_break(self, tmp_path):
+        assert self._scan(tmp_path, "- TOA down (✅ #289). check unmerged branches\n") == []
+
+    def test_superseded_quote_is_the_correction_not_the_claim(self, tmp_path):
+        assert self._scan(tmp_path, '- ✅ #772 MERGED. ⛔ do not re-cite "#772 NOT merged"\n') == []
+
+    def test_fail_open_is_not_a_state(self, tmp_path):
+        assert self._scan(tmp_path, "- #70 chatops JWT fail-open fixed\n") == []
+
+    def test_only_injected_files_are_scanned(self, tmp_path):
+        (tmp_path / "domain").mkdir()
+        assert self._scan(tmp_path, "- #123 OPEN\n", name="domain/x.md") == []
+
+    def test_health_lists_claims_without_red_token(self, tmp_path, capsys):
+        (tmp_path / "MEMORY.md").write_text("# index\n")
+        (tmp_path / "team-standing-gates.md").write_text("- PR #473 open, draft\n")
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert "team-standing-gates.md:1  #473 [open]" in out
+        assert "\033[31m\033[1mRED\033[0m" not in out
+
+
+class TestScanPinRemovals:
+    """Gap 93: the history half of the pinned-bullet rule (Bash rewrites, instant commits)."""
+    PIN = "- 📌 🔴 **a pinned fact with a distinctive headline** detail → project/a.md"
+    PIN2 = "- 📌 ✅ **a second pinned fact, also distinctive** detail → project/b.md"
+
+    _git = staticmethod(TestScanUnionSplices._git)
+
+    def _repo(self, d):
+        self._git(d, "init", "-q")
+        (d / "team-recent-state.md").write_text(f"## Recent State (2026-10-24)\n{self.PIN}\n{self.PIN2}\n")
+        self._git(d, "add", "-A")
+        self._git(d, "commit", "-q", "-m", "base")
+
+    def _drop_pin(self, d, commit=True):
+        f = d / "team-recent-state.md"
+        f.write_text(f.read_text().replace(self.PIN + "\n", ""))
+        if commit:
+            self._git(d, "commit", "-qam", "drop")
+
+    def test_not_a_repo_is_empty(self, tmp_path):
+        assert mn.scan_pin_removals(tmp_path) == []
+
+    def test_committed_bare_delete_is_reported(self, tmp_path):
+        self._repo(tmp_path)
+        self._drop_pin(tmp_path)
+        hits = mn.scan_pin_removals(tmp_path)
+        assert [(f, line) for f, _rev, _d, line in hits] == [("team-recent-state.md", self.PIN)]
+
+    def test_uncommitted_delete_is_reported_as_worktree(self, tmp_path):
+        self._repo(tmp_path)
+        self._drop_pin(tmp_path, commit=False)
+        assert [rev for _f, rev, _d, _l in mn.scan_pin_removals(tmp_path)] == ["worktree"]
+
+    def test_archived_delete_is_clean(self, tmp_path):
+        self._repo(tmp_path)
+        (tmp_path / "archive").mkdir()
+        (tmp_path / "archive" / "recent-state-2026-10.md").write_text(self.PIN + "\n")
+        self._drop_pin(tmp_path)
+        assert mn.scan_pin_removals(tmp_path) == []
+
+    def test_in_place_compression_is_clean(self, tmp_path):
+        self._repo(tmp_path)
+        f = tmp_path / "team-recent-state.md"
+        f.write_text(f.read_text().replace(" detail → project/a.md", " → project/a.md"))
+        self._git(tmp_path, "commit", "-qam", "compress")
+        assert mn.scan_pin_removals(tmp_path) == []
+
+    def test_failed_scan_is_none_not_clean(self, tmp_path, monkeypatch):
+        self._repo(tmp_path)
+        def boom(*a, **k):
+            raise OSError("git gone")
+        monkeypatch.setattr(mn.subprocess, "run", boom)
+        assert mn.scan_pin_removals(tmp_path) is None
+
+    def test_health_prints_the_banner(self, tmp_path, monkeypatch, capsys):
+        self._repo(tmp_path)
+        self._drop_pin(tmp_path)
+        monkeypatch.setattr(mn, "scan_pin_removals", lambda d: [("team-recent-state.md", "abc1234", "2026-10-24", self.PIN)])
+        mn.cmd_health(tmp_path, [])
+        out = capsys.readouterr().out
+        assert "(Gap 93:" in out and "All files within threshold" not in out

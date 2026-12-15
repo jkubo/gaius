@@ -34,17 +34,20 @@ from gaius.extract import (
     count_domain_hits, tag_domains_from_specs, extract_section,
 )
 from gaius.facts import init_db, upsert_fact
+from gaius.evidence import evidence_label
 from gaius.leitner import (
     box_histogram,
     draw,
     grade,
     item_weight,
 )
-from gaius.scoring import load_domain_stats, BOOTSTRAP_THRESHOLD
+from gaius.scoring import load_domain_stats, BOOTSTRAP_THRESHOLD, inference_urgency
 
 # Agent harnesses set these. `gaius quiz` writes confidence_source='human' on
 # confirm, so an agent running it forges the corpus_audit trust anchor.
 _AGENT_ENV = (
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
     "GROK_AGENT",
     "GROK_SESSION_ID",
     "CLAUDECODE",
@@ -428,24 +431,34 @@ def cmd_next_gemini(conn: sqlite3.Connection, staging_dir: Path = None,
         print(f"  Query:  sqlite3 {_core.DB_PATH} \"SELECT domain, fact_text FROM facts ORDER BY domain, score DESC\"")
 
 
+_ACTIVE_FACT = ("tombstoned_at IS NULL AND COALESCE(outcome, '') != 'rejected' "
+                "AND COALESCE(review_state, '') != 'rejected'")
+
+
+def _pending_count(conn):
+    return conn.execute(
+        f"SELECT COUNT(*) FROM facts WHERE review_state='pending' AND {_ACTIVE_FACT}"
+    ).fetchone()[0]
+
+
 def _cmd_next_pending_fact(conn) -> bool:
     """Show the highest-priority pending fact. Returns True if one was shown.
 
     Also re-queues deferred facts whose reopen date has passed.
     """
-    # Re-queue deferred facts past their reopen date (conflict_with holds ISO date)
+    # Re-queue deferred facts past their reopen date
     now_iso = datetime.now(timezone.utc).isoformat()
     conn.execute(
         "UPDATE facts SET review_state='pending' "
-        "WHERE review_state='deferred' AND conflict_with IS NOT NULL AND conflict_with < ?",
+        "WHERE review_state='deferred' AND reopen_at IS NOT NULL AND reopen_at < ?",
         (now_iso,)
     )
     conn.commit()
 
     row = conn.execute("""
-        SELECT id, fact_text, domain, confidence, confidence_source, conflict_with, first_seen
-        FROM facts
-        WHERE review_state = 'pending'
+        SELECT * FROM facts
+        WHERE review_state = 'pending' AND tombstoned_at IS NULL
+          AND COALESCE(outcome, '') != 'rejected'
         ORDER BY (1.0 - confidence) * score DESC
         LIMIT 1
     """).fetchone()
@@ -453,9 +466,7 @@ def _cmd_next_pending_fact(conn) -> bool:
     if not row:
         return False
 
-    pending_count = conn.execute(
-        "SELECT COUNT(*) FROM facts WHERE review_state = 'pending'"
-    ).fetchone()[0]
+    pending_count = _pending_count(conn)
 
     conflict_info = ""
     if row['conflict_with']:
@@ -470,11 +481,13 @@ def _cmd_next_pending_fact(conn) -> bool:
     print(f"[PENDING FACT]  id={row['id']}  domain={row['domain']}")
     print(f"Confidence:     {conf_pct}%  ({row['confidence_source']})")
     print(f"First seen:     {(row['first_seen'] or '')[:19]}")
+    print(f"Evidence:       {evidence_label(row)}")
     print(f"Pending queue:  {pending_count}")
     print("=" * 68)
     print(f"\n{row['fact_text']}{conflict_info}")
     print(f"\n{'=' * 68}")
     print(f"Confirm:  gaius confirm {row['id']}")
+    print(f"If independently checked: gaius confirm {row['id']} --checked")
     print(f"Reject:   gaius reject {row['id']}")
     print(f"Defer:    gaius defer {row['id']}")
     return True
@@ -605,26 +618,53 @@ def _resolve_fact_id(args, cmd_name: str) -> int:
         sys.exit(1)
 
 
-def cmd_confirm(args):
-    """Mark a pending fact as confirmed by a human reviewer.
-
-    Sets confidence=1.0, confidence_source='human', review_state='confirmed'.
-    Human-only: require_human('confirm') refuses an agent shell or non-tty.
-    Usage: gaius confirm <fact-id>
-    """
-    require_human("confirm")
-    fact_id = _resolve_fact_id(args, 'confirm')
-    conn = init_db()
-    row = conn.execute("SELECT id, fact_text, domain FROM facts WHERE id = ?", (fact_id,)).fetchone()
-    if not row:
-        print(f"No fact with id={fact_id}", file=sys.stderr)
-        sys.exit(1)
-    conn.execute(
-        "UPDATE facts SET review_state='confirmed', confidence=1.0, confidence_source='human' WHERE id=?",
-        (fact_id,)
+def _human_confirm(conn, fact_id, *, checked=False):
+    """Called only after require_human. Keep endorsement and check dates separate."""
+    now = datetime.now(timezone.utc).isoformat()
+    updated = conn.execute(
+        "UPDATE facts SET review_state='confirmed', confidence=1.0, confidence_source='human', "
+        f"human_reviewed_at=?, reopen_at=NULL WHERE id=? AND {_ACTIVE_FACT}",
+        (now, fact_id),
     )
+    if not updated.rowcount:
+        return False
+    if checked:
+        conn.execute(
+            "UPDATE facts SET last_verified_at=?, last_verification_result='human-checked' WHERE id=?",
+            (now, fact_id),
+        )
+    return True
+
+
+def _human_reject(conn, fact_id):
+    # Preserve the rejected claim (including its link) for audit. Remove
+    # references to it from the active side without approving that claim.
+    conn.execute("UPDATE facts SET review_state='rejected', outcome='rejected' WHERE id=?",
+                 (fact_id,))
+    conn.execute(f"UPDATE facts SET conflict_with=NULL WHERE conflict_with=? AND {_ACTIVE_FACT}",
+                 (str(fact_id),))
+
+
+def cmd_confirm(args):
+    """Endorse a fact. Use --checked only after consulting current evidence."""
+    require_human("confirm")
+    parser = argparse.ArgumentParser(prog="gaius confirm", allow_abbrev=False)
+    parser.add_argument("fact_id", type=int)
+    parser.add_argument("--checked", action="store_true",
+                        help="attest that you independently checked current evidence")
+    parsed = parser.parse_args(args)
+    fact_id = parsed.fact_id
+    conn = init_db()
+    row = conn.execute(
+        f"SELECT id, fact_text FROM facts WHERE id=? AND {_ACTIVE_FACT}",
+        (fact_id,),
+    ).fetchone()
+    if not row or not _human_confirm(conn, fact_id, checked=parsed.checked):
+        conn.rollback()
+        print(f"No active fact with id={fact_id}", file=sys.stderr)
+        sys.exit(1)
     conn.commit()
-    pending = conn.execute("SELECT COUNT(*) FROM facts WHERE review_state='pending'").fetchone()[0]
+    pending = _pending_count(conn)
     print(f"✓ Confirmed: [{fact_id}] {row['fact_text'][:80]}  |  {pending} pending remaining")
 
 
@@ -646,9 +686,9 @@ def cmd_reject(args):
         sys.exit(1)
     # outcome='rejected' is the value every inject/search query filters on —
     # review_state alone left rejected facts in the inject candidate pool.
-    conn.execute("UPDATE facts SET review_state='rejected', outcome='rejected' WHERE id=?", (fact_id,))
+    _human_reject(conn, fact_id)
     conn.commit()
-    pending = conn.execute("SELECT COUNT(*) FROM facts WHERE review_state='pending'").fetchone()[0]
+    pending = _pending_count(conn)
     print(f"✗ Rejected: [{fact_id}] {row['fact_text'][:80]}  |  {pending} pending remaining")
 
 
@@ -665,12 +705,17 @@ def cmd_defer(args):
         print(f"No fact with id={fact_id}", file=sys.stderr)
         sys.exit(1)
     reopen_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
-    conn.execute(
-        "UPDATE facts SET review_state='deferred', conflict_with=? WHERE id=?",
+    updated = conn.execute(
+        "UPDATE facts SET review_state='deferred', reopen_at=? WHERE id=? "
+        f"AND review_state IN ('pending','deferred','agent-reviewed') AND {_ACTIVE_FACT}",
         (reopen_at, fact_id)
     )
+    if not updated.rowcount:
+        conn.rollback()
+        print(f"Fact {fact_id} is unavailable for deferral", file=sys.stderr)
+        sys.exit(1)
     conn.commit()
-    pending = conn.execute("SELECT COUNT(*) FROM facts WHERE review_state='pending'").fetchone()[0]
+    pending = _pending_count(conn)
     print(f"⏸  Deferred: [{fact_id}] {row['fact_text'][:80]}  |  re-opens {reopen_at[:10]}")
     print(f"   {pending} pending remaining")
 
@@ -703,9 +748,15 @@ def cmd_agent_review(args):
         print(f"No fact with id={fact_id}", file=sys.stderr)
         sys.exit(1)
     # review_state ONLY — confidence / confidence_source deliberately left as-is.
-    conn.execute("UPDATE facts SET review_state='agent-reviewed' WHERE id=?", (fact_id,))
+    updated = conn.execute(
+        "UPDATE facts SET review_state='agent-reviewed' WHERE id=? "
+        f"AND review_state IN ('pending','agent-reviewed') AND {_ACTIVE_FACT}", (fact_id,))
+    if not updated.rowcount:
+        conn.rollback()
+        print(f"Fact {fact_id} is unavailable for agent review", file=sys.stderr)
+        sys.exit(1)
     conn.commit()
-    pending = conn.execute("SELECT COUNT(*) FROM facts WHERE review_state='pending'").fetchone()[0]
+    pending = _pending_count(conn)
     print(f"⤷ Agent-reviewed: [{fact_id}] {row['fact_text'][:80]}  |  {pending} pending remaining")
 
 
@@ -717,10 +768,13 @@ def _quiz_eligible(conn) -> list:
                COALESCE(leitner_box, 0) AS leitner_box,
                COALESCE(leitner_seen, 0) AS leitner_seen,
                COALESCE(leitner_correct, 0) AS leitner_correct,
-               COALESCE(leitner_wrong, 0) AS leitner_wrong
+               COALESCE(leitner_wrong, 0) AS leitner_wrong,
+               COALESCE(is_inference, 0) AS is_inference,
+               COALESCE(parent_count, 0) AS parent_count
         FROM facts
         WHERE tombstoned_at IS NULL
           AND (outcome IS NULL OR outcome != 'rejected')
+          AND COALESCE(review_state, '') != 'rejected'
           AND COALESCE(fact_type, 'operational') != 'live'
         """
     ).fetchall()
@@ -812,13 +866,21 @@ def cmd_quiz(args):
 
     ids = [str(r["id"]) for r in rows]
     by_id = {str(r["id"]): r for r in rows}
-    session = draw(ids, progress, k=parsed.budget)
+    # HOTL: a DERIVED fact is drawn sooner than its box alone would schedule it,
+    # because an unreviewed guess is worth the human's turn before an unreviewed
+    # observation is. It is a draw-weight multiplier, not a queue-jump — box
+    # policy still governs, and an observed fact is never crowded out entirely.
+    urgency = {
+        str(r["id"]): inference_urgency(r["is_inference"], r["parent_count"])
+        for r in rows
+    }
+    session = draw(ids, progress, k=parsed.budget, urgency=urgency)
     if not session:
         print("No eligible facts to quiz. Run: gaius retire")
         return
 
     print(f"gaius quiz — {len(session)} of {len(ids)} eligible  (y=still true, n=reject, s=skip)")
-    print("A miss drops the box to 0. First 'y' writes confidence_source='human'; repeats only move the box.")
+    print("A miss drops the box to 0. Each 'y' renews the endorsement without adding a sighting.")
     print()
 
     answered = 0
@@ -826,7 +888,12 @@ def cmd_quiz(args):
         row = by_id[item_id]
         rec = progress[item_id]
         print("=" * 68)
-        print(f"[{row['domain']}] id={row['id']}  box={rec['b']}  seen={rec['n']}  weight={item_weight(rec)}")
+        _u = urgency.get(item_id, 1.0)
+        print(f"[{row['domain']}] id={row['id']}  box={rec['b']}  seen={rec['n']}  weight={item_weight(rec, _u)}")
+        if row["is_inference"]:
+            _pc = int(row["parent_count"] or 0)
+            print(f"  ⚠ INFERRED{f' from {_pc} fact(s)' if _pc else ''} — derived, not observed. "
+                  f"Decays on a 30d clock; drawn {_u:.2f}x sooner.")
         print("=" * 68)
         print("source:")
         print(row["fact_text"])
@@ -842,10 +909,7 @@ def cmd_quiz(args):
         if raw in ("n", "no"):
             new = grade(rec, False)
             _quiz_write_progress(conn, row["id"], new)
-            conn.execute(
-                "UPDATE facts SET review_state='rejected', outcome='rejected' WHERE id=?",
-                (row["id"],),
-            )
+            _human_reject(conn, row["id"])
             conn.commit()
             progress[item_id] = new
             answered += 1
@@ -853,15 +917,11 @@ def cmd_quiz(args):
             continue
         if raw in ("y", "yes"):
             new = grade(rec, True)
+            if not _human_confirm(conn, row["id"]):
+                conn.rollback()
+                print("  skipped — fact no longer active")
+                continue
             _quiz_write_progress(conn, row["id"], new)
-            # First confirm writes the human anchor. Repeats only move the box —
-            # box promotion must not inflate inject rank by repetition alone.
-            if row["confidence_source"] != "human":
-                conn.execute(
-                    "UPDATE facts SET review_state='confirmed', confidence=1.0, "
-                    "confidence_source='human' WHERE id=?",
-                    (row["id"],),
-                )
             conn.commit()
             progress[item_id] = new
             answered += 1
@@ -1136,7 +1196,13 @@ def cmd_rescan(args):
 
 
 def cmd_batch(args):
-    """Print all unreviewed summaries with signal, one after another."""
+    """Print complete unreviewed summaries with signal, optionally bounded."""
+    parser = argparse.ArgumentParser(prog="gaius batch")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="show at most N complete summaries (default: all)")
+    parsed = parser.parse_args(args)
+    if parsed.limit is not None and parsed.limit < 1:
+        parser.error("--limit must be positive")
     staged = load_staged()
     # State-change summaries first — operational transitions rot project files
     # fastest when their review is delayed.
@@ -1150,10 +1216,13 @@ def cmd_batch(args):
         return
 
     sc_count = sum(1 for e in unreviewed if e.get("state_change"))
+    shown = unreviewed[:parsed.limit]
     print(f"Batch mode: {len(unreviewed)} summaries with signal"
-          + (f" ({sc_count} ⚡state-change, listed first)" if sc_count else "") + "\n")
+          + (f" ({sc_count} ⚡state-change, listed first)" if sc_count else "")
+          + (f"; showing {len(shown)} complete summaries" if parsed.limit is not None else "")
+          + "\n")
 
-    for i, e in enumerate(unreviewed, 1):
+    for i, e in enumerate(shown, 1):
         source_tag = " [mined]" if e.get("source") == "mined" else ""
         sc_tag = " ⚡STATE-CHANGE — verify project files reflect this" if e.get("state_change") else ""
         print("=" * 68)

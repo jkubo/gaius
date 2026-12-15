@@ -26,15 +26,21 @@ MutProgress = MutableMapping[str, dict]
 
 
 def qid(text: str) -> str:
-    """djb2 of the question text, unsigned 32-bit, base36.
+    """djb2 of the question text's UTF-16 code units, unsigned 32-bit, base36.
 
-    Byte-identical to the prep-console `qid()` so a deck keyed here and a
-    deck keyed in the HTML app share progress. Editing `text` mints a new
-    id and deliberately resets that item's box.
+    Byte-identical to the prep-console `qid()` (JS `charCodeAt`) so a deck
+    keyed here and a deck keyed in the HTML app share progress. Editing
+    `text` mints a new id and deliberately resets that item's box.
+
+    UTF-16 units, not code points (2026-11-08): the two agree on every BMP
+    character and split on anything astral (an emoji, a math letter), where
+    the page sees a surrogate pair. Hashing code points gave such a card a
+    key the page never computes.
     """
+    data = text.encode("utf-16-le", "surrogatepass")
     h = 5381
-    for ch in text:
-        h = (((h << 5) + h) ^ ord(ch)) & 0xFFFFFFFF
+    for i in range(0, len(data), 2):
+        h = (((h << 5) + h) ^ (data[i] | data[i + 1] << 8)) & 0xFFFFFFFF
     return _to_base36(h)
 
 
@@ -49,16 +55,31 @@ def _to_base36(n: int) -> str:
     return "".join(reversed(chars))
 
 
-def item_weight(rec: Mapping[str, int] | None) -> int:
-    """Draw weight for one item. Unseen uses NEW_WEIGHT even if box defaults to 0."""
+def item_weight(rec: Mapping[str, int] | None, urgency: float = 1.0) -> int:
+    """Draw weight for one item. Unseen uses NEW_WEIGHT even if box defaults to 0.
+
+    `urgency` is an optional caller-supplied multiplier for items that deserve to
+    be asked about sooner than their box alone implies (gaius uses it for derived
+    facts — see gaius.scoring.inference_urgency). It stays a plain number here on
+    purpose: this module knows about boxes, not about what a deck's items mean, so
+    the policy that decides urgency lives with the caller. Default 1.0 leaves the
+    shipped box policy byte-identical.
+
+    The result is kept integral and floored at 1 — `draw` samples with
+    randrange over the weight sum, and no item may become undrawable.
+    """
     if rec is None or int(rec.get("n") or 0) == 0:
-        return NEW_WEIGHT
-    b = int(rec.get("b") or 0)
-    if b < 0:
-        b = 0
-    if b > MAX_BOX:
-        b = MAX_BOX
-    return BOX_WEIGHT[b]
+        base = NEW_WEIGHT
+    else:
+        b = int(rec.get("b") or 0)
+        if b < 0:
+            b = 0
+        if b > MAX_BOX:
+            b = MAX_BOX
+        base = BOX_WEIGHT[b]
+    if urgency == 1.0:
+        return base
+    return max(1, int(round(base * float(urgency))))
 
 
 def grade(rec: Mapping[str, int] | None, correct: bool) -> dict:
@@ -84,11 +105,16 @@ def draw(
     progress: Progress,
     rng: random.Random | None = None,
     k: int = 1,
+    urgency: Mapping[str, float] | None = None,
 ) -> list[str]:
     """Weighted sample without replacement. Empty pool → empty list.
 
     `k` is a session budget. Mastered items keep a weight of 1 so they can
     still appear; they do not vanish from the deck.
+
+    `urgency` optionally maps item id → multiplier (missing ids default to 1.0),
+    letting a caller pull specific items forward without touching box policy.
+    Omitting it reproduces the shipped behaviour exactly.
     """
     ids = [i for i in item_ids if i]
     if not ids:
@@ -98,7 +124,10 @@ def draw(
     chosen: list[str] = []
     pool = list(ids)
     for _ in range(k):
-        weights = [item_weight(progress.get(i)) for i in pool]
+        weights = [
+            item_weight(progress.get(i), (urgency or {}).get(i, 1.0))
+            for i in pool
+        ]
         total = sum(weights)
         if total <= 0:
             break

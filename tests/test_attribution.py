@@ -43,6 +43,12 @@ def _fact_row(db_path, fact_text):
 
 @requires_mcp
 class TestMCPAttribution:
+    @pytest.fixture(autouse=True)
+    def clear_harness(self, monkeypatch):
+        for name in ("GAIUS_SESSION_UUID", "CLAUDE_SESSION_ID", "GROK_SESSION_ID",
+                     "CODEX_SESSION_ID", "CODEX_THREAD_ID"):
+            monkeypatch.delenv(name, raising=False)
+
     def test_distinct_sessions_corroborate_distinctly(self, tmp_path, monkeypatch):
         db = tmp_path / "facts.db"
         monkeypatch.setattr(_core, "DB_PATH", db)
@@ -50,15 +56,17 @@ class TestMCPAttribution:
         from gaius import mcp_server
 
         text = "The widget cache TTL is sixty seconds in the default profile."
-        mcp_server.gaius_fact_add(text, "jdt", source="sess-a")
-        mcp_server.gaius_fact_add(text, "jdt", source="sess-b")
+        monkeypatch.setenv("GAIUS_SESSION_UUID", "sess-a")
+        mcp_server.gaius_fact_add(text, "app", source="label")
+        monkeypatch.setenv("GAIUS_SESSION_UUID", "sess-b")
+        mcp_server.gaius_fact_add(text, "app", source="label")
 
         row = _fact_row(db, text)
         assert set(json.loads(row["sessions"])) == {"sess-a", "sess-b"}, "writers collapsed"
         assert "agent-x" in json.loads(row["agents"]), "GAIUS_AGENT not threaded"
         assert row["confirmation_count"] >= 2
 
-    def test_default_preserves_legacy_identity(self, tmp_path, monkeypatch):
+    def test_default_source_cannot_manufacture_distinct_sessions(self, tmp_path, monkeypatch):
         db = tmp_path / "facts.db"
         monkeypatch.setattr(_core, "DB_PATH", db)
         monkeypatch.delenv("GAIUS_AGENT", raising=False)
@@ -66,10 +74,22 @@ class TestMCPAttribution:
         from gaius import mcp_server
 
         text = "Legacy default fact about block storage on the default nodes."
-        mcp_server.gaius_fact_add(text, "storage")  # source defaults to "session"
+        mcp_server.gaius_fact_add(text, "storage")
+        reply = mcp_server.gaius_fact_add(text, "storage", source="another-label")
 
         row = _fact_row(db, text)
         assert json.loads(row["agents"]) == ["operator"], "default agent changed"
-        assert json.loads(row["sessions"]) == ["session"], "default session changed"
+        assert json.loads(row["sessions"]) == ["mcp"]
+        assert row["confirmation_count"] == 1
+        assert "confirmations: 1" in reply
 
-
+    def test_privileged_source_and_invalid_type(self, tmp_path, monkeypatch):
+        db = tmp_path / "facts.db"
+        monkeypatch.setattr(_core, "DB_PATH", db)
+        monkeypatch.setenv("CODEX_THREAD_ID", "thread-a")
+        from gaius import mcp_server
+        text = "The widget cache TTL is sixty seconds in the default profile."
+        assert "private" not in mcp_server.gaius_fact_add(text, "ops", fact_type="private")
+        mcp_server.gaius_fact_add(text, "ops", source="domain")
+        assert json.loads(_fact_row(db, text)["sessions"]) == ["thread-a"]
+        assert _core.init_db(db).execute("SELECT source FROM facts").fetchone()[0] == "session"

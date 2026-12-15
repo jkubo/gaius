@@ -46,7 +46,7 @@ from gaius.extract import (
     classify_procedure, extract_procedure, sample_entry, tag_domains,
     tag_domains_from_specs, extract_delta_lines, load_domain_specs,
     is_gemini_cold, strip_bloat, GEMINI_NOISE_SUBJECTS, GEMINI_CREDENTIAL_PATTERNS,
-    CREDENTIAL_PATTERNS, has_credential, RE_SECRET_PREFIX, _is_noise,
+    CREDENTIAL_PATTERNS, has_credential, _is_noise,
     _seeded_score, _extract_clarified_intent,
     DECISION_KEYWORDS, _ERROR_KEYWORDS,
 )
@@ -1262,17 +1262,35 @@ def archive_session(path, strip_before_archive=True):
     # This is the third S3 egress path for session bytes (the other two are
     # the rclone calls in gaius-session-stop / gaius-nightly-sync, both now
     # routed through hooks/gaius-scrub-upload).
+    #
+    # DROP WHOLE, not redact in place (cot-retention-scrub-policy Q1(a), signed
+    # 2026-10-06): a record that carries credential material ships as a
+    # tombstone, through the same gaius.scrub function the upload hook calls, so
+    # the archive and the session mirror cannot disagree on what leaves. The
+    # drop is decided on the ORIGINAL record as well as the stripped one,
+    # because strip_bloat truncates and can cut a token below the matcher's
+    # length floor. Imported here, inside the try, so an import failure aborts
+    # the archive instead of escaping it.
     try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as tmp:
+        from gaius.scrub import scrub_jsonl_bytes
+
+        def _strip_record(line):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                return line
+            if not isinstance(entry, dict):
+                return line
+            stripped = strip_bloat(entry)
+            return line if stripped is entry else json.dumps(stripped)
+
+        out, _stats = scrub_jsonl_bytes(
+            Path(path).read_bytes(),
+            transform=_strip_record if strip_before_archive else None,
+        )
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".jsonl", delete=False) as tmp:
             tmp_path = tmp.name
-            with open(path) as src:
-                for line in src:
-                    try:
-                        entry = json.loads(line)
-                        out = json.dumps(strip_bloat(entry) if strip_before_archive else entry)
-                    except json.JSONDecodeError:
-                        out = line.rstrip("\n")
-                    tmp.write(RE_SECRET_PREFIX.sub("«REDACTED-CREDENTIAL»", out) + "\n")
+            tmp.write(out)
         upload_path = tmp_path
     except Exception as e:
         # FAIL CLOSED. The previous behaviour here was to fall back to

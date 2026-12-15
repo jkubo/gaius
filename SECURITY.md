@@ -36,3 +36,24 @@ upgrade to the newest version to pick up a fix.
 |---------------|-----|
 | latest release | yes |
 | anything older | no |
+
+## Handling local data
+
+Treat session logs, the corpus, telemetry, backups and diagnostic exports
+as private. New default corpus and telemetry files use owner-only modes
+on POSIX. Review older files, custom paths and their parent directories.
+Keep the optional rank worker on a private local socket. It holds a
+readable copy of eligible facts in memory.
+
+- A hook or MCP response can pass retrieved text to the host agent and
+  its model provider. Inspect imported notes as untrusted input. Check
+  current evidence before taking action. Review shell probes separately.
+- Injection explanations omit task and fact text. Linked IDs, hashes,
+  domain names and timing patterns can still reveal sensitive activity.
+  Set `GAIUS_TRACE=0` to stop new explanations. Other telemetry continues.
+  Trace cleanup runs on writes, so old files or backups can retain data.
+- [Monitoring](docs/monitor.md) records aggregate history only with
+  `--record`. Desktop alerts are optional. Inspect reports locally and
+  remove identifying data before sharing them.
+- For a private report, prefer a minimal synthetic session. Never attach
+  live databases, logs, plugin settings or authentication material.

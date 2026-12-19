@@ -4,6 +4,17 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- [`gaius changes` and `gaius practice`](docs/changes.md) connect Git changes
+  to earlier mentions in local memory. Compare an optional resource snapshot,
+  recall a setting and apply it to a decision. Delayed practice is recorded
+  separately from fact review. The [Quartz incident](examples/quartz/README.md)
+  runs offline. Practice accepts equivalent units and lets you skip either
+  prompt without changing progress.
+
 ## 0.3.0
 
 See [0.3 release notes](docs/release-0.3.0.md) for upgrade, verification and rollback steps.

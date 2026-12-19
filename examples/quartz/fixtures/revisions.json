@@ -1,0 +1,6 @@
+{
+  "r17": {"retry_minutes": 15, "manual_replay": "new_job"},
+  "r18": {"retry_minutes": 30, "manual_replay": "new_job"},
+  "reason": "We extended the retry window because short email outages sent too many recoverable jobs to manual review.",
+  "incident": {"age": 20, "recovery": 23, "next_retry": 25}
+}

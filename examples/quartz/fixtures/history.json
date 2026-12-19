@@ -1,0 +1,5 @@
+[
+  "Quartz r17 retries failed deliveries for 15 minutes before handing them off for manual review.",
+  "Quartz r17 retains delivery logs for 15 minutes to help the support team investigate delayed receipts.",
+  "Harbor retries stalled payments for 15 minutes before asking an operator to investigate the payment."
+]

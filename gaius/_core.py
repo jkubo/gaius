@@ -34,6 +34,8 @@ Commands:
   doctor      Report recent delivery, timing and evidence coverage
   rankd       Run or inspect the optional local rank worker
   search      Search active facts using a read-only connection
+  changes     Compare committed settings and find earlier mentions in local memory
+  practice    Try a recall and decision exercise from a configuration change
   landscape   Run live landscape commands for a domain (cached by TTL)
   skills      List all skills with domain/trigger/gate/line-count
   index       Parse JSONL, build domain index, write deltas and corpus
@@ -1117,7 +1119,19 @@ def cmd_domains(args):
     return run(args)
 
 
+def cmd_changes(args):
+    from gaius.change_review import run
+    return run("changes", args)
+
+
+def cmd_practice(args):
+    from gaius.change_review import run
+    return run("practice", args)
+
+
 COMMANDS = {
+    "changes":    cmd_changes,
+    "practice":   cmd_practice,
     "monitor":    cmd_monitor,
     "domains":    cmd_domains,
     "explain":    cmd_explain,
@@ -1249,6 +1263,10 @@ def main():
     parser.add_argument("--format", type=str, default="claude", choices=SUPPORTED_FORMATS,
                         help="Session format (default: claude)")
     parsed = parser.parse_args(global_argv)
+
+    # Repository exercises use neither session directories nor a writable corpus.
+    if command in {"changes", "practice"}:
+        return _exit_from_handler(COMMANDS[command](cmd_argv))
 
     # Resolve sessions directory: flag > env > default
     if parsed.sessions_dir:

@@ -1,19 +1,27 @@
 # Gaius
 
-**Search past coding sessions and decide what an agent should see next.**
+**Keep up with the systems your AI agents build.**
+
+An agent doubles the retry window on an email worker. A receipt is twenty
+minutes late. Would you replay it? The right call changed with one line
+of configuration.
+
+**[Try the Quartz incident](examples/quartz/demo.html)** · Download the
+HTML file and open it locally. No install or network required. Compare
+the two outcomes, see why a replay can send a duplicate, then try the
+recall check again tomorrow. [How it works](examples/quartz/README.md)
+
+In your own repository, `gaius changes --review` finds committed settings
+that differ from a supplied snapshot or whose previous values appear in
+your session notes. Run `gaius practice` first for a blind check. Recall
+the setting, make a decision and see the evidence. [Practice guide](docs/changes.md)
 
 Gaius extracts claims from session logs into a local SQLite database. You
 can look up an old incident, inspect its evidence and correct it before
 relying on it. Optional hooks send selected history to Claude Code or
 Codex. The core works without a model API or background service.
 
-Start with a manual lookup. A previous session might tell you that a
-queue retries failed jobs for fifteen minutes. Gaius can show how many
-sessions repeated that claim, when someone last checked it and whether
-another record conflicts. Check the current queue configuration before
-acting. Several agents may have read the same outdated document.
-
-[Getting started](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md) · [Upgrade from 0.2](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md#upgrade-from-02) · [0.3 release notes](https://github.com/jkubo/gaius/blob/v0.3.0/docs/release-0.3.0.md) · [Changes](https://github.com/jkubo/gaius/blob/v0.3.0/CHANGELOG.md) · [License](https://github.com/jkubo/gaius/blob/v0.3.0/LICENSE)
+[Getting started](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md) · [Upgrade from 0.2](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md#upgrade-from-02) · [0.3 release notes](https://github.com/jkubo/gaius/blob/v0.3.0/docs/release-0.3.0.md) · [Changelog](CHANGELOG.md) · [License](https://github.com/jkubo/gaius/blob/v0.3.0/LICENSE)
 
 ## Install
 
@@ -21,12 +29,13 @@ Use Python 3.11 or newer. The distribution is **`gaius-memory`**. The
 command and Python import are both `gaius`. The bare PyPI project named
 `gaius` is unrelated.
 
-Install **0.3.0** in a fresh environment and check both entry points.
+For the unreleased commands, install this checkout from the directory
+containing `pyproject.toml`. The 0.3.0 package predates these examples.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'gaius-memory==0.3.0'
+python -m pip install .
 gaius monitor --help
 gaius-hook --help
 ```
@@ -34,6 +43,17 @@ gaius-hook --help
 Find the public source on [GitHub](https://github.com/jkubo/gaius).
 The [install guide](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md#install) covers choosing a
 revision, optional dependencies and checking which CLI your agent uses.
+
+### Try practice with disposable data
+
+```sh
+python3 -I examples/changes/demo.py --practice
+python3 -I examples/changes/demo.py --practice --git-only
+```
+
+The same two files change in both runs. With memory, a note about
+the old backup policy puts the restore question first. With Git alone,
+the first question is about worker count. Both runs use temporary homes.
 
 ## Try it before enabling hooks
 

@@ -6,6 +6,7 @@ that fail SILENTLY if broken: no body in a notice, exactly-once notice, the Stop
 at-least-once on failure, re-ring on overflow/withhold/error, no mail without an explicit
 boundary, TTLs, identity, and hook/module parity on the doorbell contract."""
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -101,11 +102,160 @@ def test_send_to_unknown_is_refused_and_stores_nothing(world, monkeypatch, capsy
     assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
 
 
+def test_oversize_refused_and_previews_labeled(world, monkeypatch, capsys):
+    from io import StringIO
+    _as(monkeypatch, A)
+    args = ["--db", world]
+    body = "雪" * (cc.MSG_BODY_LIMIT - 5) + " hold"
+    monkeypatch.setattr(sys, "stdin", StringIO(body + "!"))
+    assert cc.cmd_messages([*args, "send", B, "-", "--json"]) == 2
+    assert "2000" in capsys.readouterr().err
+    assert cc.cmd_messages([*args, "send", B, body, "--json"]) == 0
+    mid = json.loads(capsys.readouterr().out)["id"]
+    assert cc.cmd_messages([*args, "sent"]) == 0
+    assert "preview" in capsys.readouterr().out
+    _as(monkeypatch, B)
+    assert cc.cmd_messages([*args, "reply", mid, body + "!"]) == 2
+    assert cc.cmd_messages([*args, "inbox"]) == 0
+    assert "preview" in capsys.readouterr().out
+    assert cc.cmd_messages([*args, "inbox", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert row["body"] == body and row["read_at"] is None
+    assert body in _read(world, B, capsys)
+    with cc.init_concord(world) as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+
+
 def test_anonymous_sender_is_warned(world, monkeypatch, capsys):
     monkeypatch.setattr(cc, "_self_session", lambda: ("shell-4242", 4242, "jkubo"))
     cc._concord_msg_send(argparse.Namespace(db=world, to="grok-sample", body="hi",
                                             urgent=False, reply_to="", json=False))
     assert "no session identity (shell-4242)" in capsys.readouterr().err
+
+
+def test_messages_interoperates_with_legacy_mail_without_reading_a_thread(world, monkeypatch, capsys):
+    from gaius._core import COMMANDS
+
+    def messages(who, *args):
+        _as(monkeypatch, who)
+        rc = COMMANDS["messages"](["--db", world, *args, "--json"])
+        assert rc == 0
+        return json.loads(capsys.readouterr().out)
+
+    assert _send(world, monkeypatch, A, B, "review request", capsys=capsys) == 0
+    first = messages(B, "inbox")[0]["id"]
+    assert messages(B, "thread", first[:8])[0]["state"] == "unconfirmed"
+    assert "review request" in _read(world, B, capsys)
+    reply = messages(B, "reply", first[:8], "report path")["id"]
+    messages(A, "send", B, "separate request")
+    messages(A, "reply", reply, "follow-up")
+    messages(B, "reply", first, "second branch")
+    # A foreign sender cannot append to this thread by quoting the same id.
+    messages(C, "send", A, "wrong pair", "--reply-to", first)
+    rows = messages(A, "thread", reply)
+    assert [r["body"] for r in rows] == ["review request", "report path",
+                                       "follow-up", "second branch"]
+    assert rows[0]["state"] == "read" and rows[1]["reply_to"] == first
+    assert rows[1]["state"] == "unconfirmed" and rows[1]["to_sid"] == A
+    assert _brief(world, A, capsys)  # the peek didn't consume notices
+    assert messages(B, "thread", reply)[1]["state"] == "notified"
+    assert "report path" in _read(world, A, capsys)
+    assert messages(B, "thread", reply)[1]["state"] == "read"
+    assert len(messages(A, "thread", reply, "--limit", "2")) == 2
+    _as(monkeypatch, C)
+    assert cc.cmd_messages(["--db", world, "thread", first]) == 1
+    assert "review request" not in capsys.readouterr().out
+
+
+def test_reply_requires_one_direct_inbound_reference(world, monkeypatch, capsys):
+    _send(world, monkeypatch, A, B, "hello", capsys=capsys)
+    msg = _id(world, "hello")
+    _as(monkeypatch, A)
+    assert cc.cmd_messages(["--db", world, "reply", msg, "cannot reply to self"]) == 1
+    _send(world, monkeypatch, A, "*", "news", capsys=capsys)
+    _as(monkeypatch, B)
+    assert cc.cmd_messages(["--db", world, "reply", _id(world, "news"), "no broadcast"]) == 1
+    assert cc.cmd_messages(["--db", world, "thread", "missing0"]) == 1
+    with cc.init_concord(world) as conn:
+        for suffix in ("1", "2"):
+            conn.execute("INSERT INTO messages(id,from_sid,to_sid,body,created_at) VALUES(?,?,?,?,?)",
+                         ("12345678-" + suffix, A, B, "collision", cc._utcnow()))
+    assert cc.cmd_messages(["--db", world, "reply", "12345678", "ambiguous"]) == 1
+    assert "ambiguous" in capsys.readouterr().err
+    assert not cc.cmd_messages(["--db", world, "thread", "12345678-2"])
+    assert capsys.readouterr().out.count("collision") == 1
+    assert cc.cmd_messages(["--db", world, "send", A, "no bus", "--require-bus"]) == 1
+    with cc.init_concord(world) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 4
+
+
+def test_reply_does_not_route_to_a_name_that_looks_like_the_missing_sender(world, monkeypatch):
+    _send(world, monkeypatch, A, B, "hello")
+    _as(monkeypatch, B)
+    monkeypatch.setattr(cc, "_live_sessions", lambda: [LIVE[1], dict(LIVE[2], name=A)])
+    assert cc.cmd_messages(["--db", world, "reply", _id(world, "hello"), "private"]) == 1
+
+
+def test_wait_returns_one_direct_id_without_reading_or_acknowledging(world, monkeypatch, capsys):
+    _send(world, monkeypatch, B, "*", "broadcast", urgent=True, capsys=capsys)
+    _as(monkeypatch, A)
+    args = ["--db", world, "wait", "--timeout", "0", "--json"]
+    assert cc.cmd_messages(args) == 3
+    assert json.loads(capsys.readouterr().out) == {"status": "timeout"}
+    _send(world, monkeypatch, B, A, "untrusted body", capsys=capsys)
+    _as(monkeypatch, A)
+    for _ in range(2):
+        assert cc.cmd_messages(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result == {"status": "unread", "id": result["id"]}
+        assert result["id"][:8] == _id(world, "untrusted body")
+    with cc.init_concord(world) as conn:
+        assert not conn.execute("SELECT * FROM msg_receipts").fetchall()
+    assert _brief(world, A, capsys)
+    assert "untrusted body" in _read(world, A, capsys)
+    assert cc.cmd_messages(args) == 3
+
+
+def test_wait_targets_the_peer_and_parent_and_times_out(world, monkeypatch, capsys):
+    _send(world, monkeypatch, A, B, "brief", capsys=capsys)
+    parent = _id(world, "brief")
+    _send(world, monkeypatch, C, A, "wrong author", reply_to=parent, capsys=capsys)
+    _send(world, monkeypatch, B, A, "unrelated", capsys=capsys)
+    _as(monkeypatch, A)
+    args = ["--db", world, "wait", "--reply-to", parent, "--timeout", "1"]
+    assert cc.cmd_messages(args) == 3
+    assert "timeout" in capsys.readouterr().out.lower()
+    _send(world, monkeypatch, B, A, "answer", reply_to=parent, capsys=capsys)
+    _as(monkeypatch, A)
+    assert cc.cmd_messages(args) == 0
+    notice = capsys.readouterr().out
+    assert "answer" not in notice and _id(world, "answer") in notice
+    _as(monkeypatch, B)
+    assert cc.cmd_messages(args) == 1
+    assert "outgoing" in capsys.readouterr().err
+
+
+def test_wait_has_no_background_or_network_default(world, monkeypatch, capsys):
+    _as(monkeypatch, A)
+    monkeypatch.setattr(cc, "_bus_cfg", lambda: pytest.fail("isolated wait connected"))
+    args = ["--db", world, "wait", "--timeout"]
+    for seconds in ("-1", "301"):
+        assert cc.cmd_messages([*args, seconds]) == 2
+    assert cc.cmd_messages([*args, "1", "--pull"]) == 1
+    assert cc.cmd_messages([*args, "0"]) == 3
+    with cc.init_concord(world) as conn:
+        assert not conn.execute("SELECT * FROM messages").fetchall()
+
+
+def test_thread_from_legacy_short_reference_and_cycle_is_bounded(world, monkeypatch, capsys):
+    _send(world, monkeypatch, A, B, "hello", capsys=capsys)
+    root = _id(world, "hello")
+    _send(world, monkeypatch, B, A, "world", reply_to=root, capsys=capsys)
+    reply = _id(world, "world")
+    with cc.init_concord(world) as conn:
+        conn.execute("UPDATE messages SET reply_to=? WHERE body='hello'", (reply,))
+    assert cc.cmd_concord(["--db", world, "msg", "thread", reply, "--json"]) == 0
+    assert [r["body"] for r in json.loads(capsys.readouterr().out)] == ["hello", "world"]
 
 
 # ── notice vs body (the 07-21 protocol line) ─────────────────────────────────────────

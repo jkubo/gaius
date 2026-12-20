@@ -7,31 +7,43 @@ automatic context.
 ## Install
 
 Use Python 3.11 or newer. The examples use a POSIX shell. The distribution
-on [PyPI](https://pypi.org/project/gaius-memory/0.3.0/) is `gaius-memory`.
+on [PyPI](https://pypi.org/project/gaius-memory/0.4.0/) is `gaius-memory`.
 Both the Python import and the command are `gaius`.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'gaius-memory==0.3.0'
+python -m pip install 'gaius-memory==0.4.0'
 python -m pip show gaius-memory
 command -v gaius
 command -v gaius-hook
 gaius monitor --help
 gaius inject --help
+gaius changes --help
+gaius practice --help
+gaius messages --help
 ```
 
 For a source installation, activate a fresh environment and install the
-[versioned source](https://github.com/jkubo/gaius/tree/v0.3.0).
+[versioned source](https://github.com/jkubo/gaius/tree/v0.4.0).
 
 ```sh
-git clone --depth 1 --branch v0.3.0 https://github.com/jkubo/gaius.git
+git clone --depth 1 --branch v0.4.0 https://github.com/jkubo/gaius.git
 cd gaius
 python -m pip install .
 ```
 
 The core uses PyYAML and SQLite. The walkthrough needs no embedding
 service, agent, plugin or API key.
+
+Try the [offline exercise](https://github.com/jkubo/gaius/releases/download/v0.4.0/quartz.html)
+in your browser, [practice a configuration change](changes.md) or run
+a [simulated review exchange](concord.md#7-session-messages).
+
+## Upgrade from 0.3
+
+Follow the [0.4 release checklist](release-0.4.0.md#upgrade-from-030).
+The CLI, plugin and optional MCP registration should use the same version.
 
 ## Upgrade from 0.2
 
@@ -40,8 +52,8 @@ service, agent, plugin or API key.
    locations. Use a SQLite-aware backup or copy the entire data directory
    with writers stopped so pending WAL changes stay with their databases.
 2. In the environment your harness uses, run
-   `python -m pip install --upgrade gaius-memory==0.3.0`. Keep any
-   extras you depend on, for example `python -m pip install --upgrade 'gaius-memory[mcp]==0.3.0'`.
+   `python -m pip install --upgrade gaius-memory==0.4.0`. Keep any
+   extras you depend on, for example `python -m pip install --upgrade 'gaius-memory[mcp]==0.4.0'`.
    Keep your existing config. `gaius init` is for first setup.
 3. Run `gaius doctor --json` to inspect versions and existing data.
    `doctor` and `search` leave the schema alone. `gaius stats` opens the
@@ -171,7 +183,7 @@ environment, run the following. Skip this if
 the Claude plugin already registers the server.
 
 ```sh
-python -m pip install 'gaius-memory[mcp]==0.3.0'
+python -m pip install 'gaius-memory[mcp]==0.4.0'
 claude mcp add gaius -- "$(command -v gaius-mcp)"
 ```
 

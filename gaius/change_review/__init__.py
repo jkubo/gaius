@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 
-from .changes import ScanError, discover
+from .changes import ScanError, discover, repository_root
 from .config import MAX_BYTES, parse
 from .memory import evidence, scope_names
 from .practice import due_label, practice, report
@@ -120,7 +120,8 @@ def _run(opts, db):
         if (progress.is_symlink() or progress.resolve() == db.resolve()
                 or (progress.exists() and (not progress.is_file() or db.exists() and progress.samefile(db)))):
             raise ScanError("Learner history must be a separate regular file.")
-        states = report(progress, opts.repo, changes)
+        root = repository_root(opts.repo)
+        states = report(progress, root, changes)
 
     memory, hits = "disabled", {}
     if action != "report" and not opts.git_only:
@@ -132,7 +133,7 @@ def _run(opts, db):
 
     if action == "practice":
         change = _choose(opts.item, changes, states, hits)
-        practice(progress, opts.repo, change, start, tip,
+        practice(progress, root, change, start, tip,
                  _references(hits.get(change, []), memory, change))
         return
 

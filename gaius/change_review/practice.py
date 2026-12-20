@@ -135,7 +135,8 @@ def _state(conn, item):
     if not row:
         return {"attempts": 0, "misses": 0, "box": 0, "due": None}
     attempts, misses = conn.execute(
-        "SELECT count(*), sum(NOT (recall AND decision)) FROM attempts WHERE item=?", (item,)
+        "SELECT count(*), count(CASE WHEN recall=0 OR decision=0 THEN 1 END) "
+        "FROM attempts WHERE item=?", (item,)
     ).fetchone()
     last, box = row
     return {"attempts": attempts, "misses": misses, "box": box,
@@ -144,15 +145,17 @@ def _state(conn, item):
 
 def report(path, repo, changes):
     """Report only on the current questions. Never initialize a progress file."""
-    if not path.exists():
+    # An interruption between the private file creation and SQLite setup can
+    # leave a zero-byte file. Reports must not initialize it.
+    if not path.exists() or path.stat().st_size == 0:
         return [{"attempts": 0, "misses": 0, "box": 0, "due": None} for _ in changes]
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("BEGIN")
         return [_state(conn, _item(repo, c)) for c in changes]
 
 
-def record(path, item, started, recall, decision):
-    """Serialize grading and append before revealing either answer."""
+def record_recall(path, item, started, recall):
+    """Start the wait as soon as the learner submits a value."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
     os.close(fd)
@@ -165,22 +168,40 @@ def record(path, item, started, recall, decision):
         prior = _state(conn, item)
         now = int(time.time())
         delayed = prior["due"] is not None and prior["due"] <= started <= now
-        correct = recall and decision
-        box = prior["box"]
-        if delayed or not correct:
-            box = grade({"b": box}, correct)["b"]
-        conn.execute(
-            "INSERT INTO attempts(item,at,recall,decision,delayed,box) VALUES (?,?,?,?,?,?)",
-            (item, now, recall, decision, delayed, box),
-        )
-    return delayed, box
+        # The question itself gives a clue. Commit the recall before showing it.
+        # NULL means no decision yet. A correct recall alone cannot advance a box.
+        box = prior["box"] if recall else grade({"b": prior["box"]}, False)["b"]
+        return conn.execute(
+            "INSERT INTO attempts(item,at,recall,delayed,box) VALUES (?,?,?,?,?)",
+            (item, now, recall, delayed, box),
+        ).lastrowid
+
+
+def record_decision(path, item, attempt, decision):
+    """Complete the same row without holding a write lock while awaiting input."""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, decision, recall, delayed, box FROM attempts "
+            "WHERE item=? ORDER BY id DESC LIMIT 1", (item,)
+        ).fetchone()
+        # A late answer from another terminal must not overwrite newer progress.
+        if not row or row[0] != attempt or row[1] is not None:
+            raise ScanError("This attempt is no longer current. Decision not recorded.")
+        _, _, recall, delayed, box = row
+        if recall and (delayed or not decision):
+            box = grade({"b": box}, decision)["b"]
+        conn.execute("UPDATE attempts SET at=?, decision=?, box=? WHERE id=?",
+                     (int(time.time()), decision, box, attempt))
+    return bool(delayed), box
 
 
 def practice(path, repo, change, start, tip, references):
     question, expected, caution = _challenge(change)
     started = int(time.time())
     print(f"{change.label}\nWhat value is committed at {tip[:12]}? Include units where applicable.")
-    print("Press Enter at either prompt to skip without grading. Type ? to record a miss.")
+    print("Press Enter before submitting a value to skip. A submitted value counts even if you "
+          "skip the decision. Type ? to record a miss.")
     try:
         while True:
             text = input("Value > ").strip()
@@ -191,19 +212,26 @@ def practice(path, repo, change, start, tip, references):
             if answer is not None or text == "?":
                 break
             print("Unrecognized value. Check the number and units, or press Enter to skip.")
+    except (KeyboardInterrupt, EOFError):
+        raise ScanError("Practice cancelled. No attempt recorded.") from None
+
+    item = _item(repo, change)
+    recall = answer == change.new.quantity
+    attempt = record_recall(path, item, started, recall)
+    try:
         while True:
             choice = input(question + " [yes/no] > ").strip().lower()
             if not choice:
-                print("Skipped. No attempt recorded.")
+                print("Skipped decision. Recall saved. The wait has restarted.")
                 return
             if choice in {"y", "yes", "n", "no", "?"}:
                 break
             print("Please answer yes or no, or press Enter to skip.")
     except (KeyboardInterrupt, EOFError):
-        raise ScanError("Practice cancelled before feedback. No attempt recorded.") from None
-    recall = answer == change.new.quantity
+        raise ScanError("Decision cancelled. Recall saved. The wait has restarted.") from None
+
     decision = choice in ({"y", "yes"} if expected else {"n", "no"})
-    delayed, box = record(path, _item(repo, change), started, recall, decision)
+    delayed, box = record_decision(path, item, attempt, decision)
     print(f"{'Delayed check' if delayed else 'Practice'} | box {box} | "
           f"recall {'correct' if recall else 'miss'} | decision {'correct' if decision else 'miss'}")
     print(f"{start[:12]} set {change.old.text}. {tip[:12]} sets {change.new.text}. "

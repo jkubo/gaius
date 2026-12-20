@@ -147,23 +147,32 @@ For CPU, `500m` means `0.5 cores`. A number without units is accepted
 for a count, CPU in cores or a field whose name supplies the unit.
 Unrecognized formats prompt again without showing the answer.
 
-Press Enter at either prompt to skip. A skip leaves history and the due
-date unchanged and hides the answer. To record a miss on either question,
-type `?` and finish the exercise.
+Press Enter at the value prompt to skip without changing your history.
+Once you submit a value, Gaius saves the recall result **before** showing
+the decision question. Type `?` at either prompt to record a miss.
 
-Only interactive practice writes `~/.gaius/practice.sqlite3`. Existing preview
-users retain their earlier history file if present. A local problem
-identifier covers the repository location, file, resource, field and the two
-normalized quantities. A different answer starts a fresh history. The log
-stores timestamps, correctness for each response, delay eligibility and
-the resulting Leitner box. `gaius practice --report` shows attempts, misses, box and next due
-time without revealing the answer.
+If you skip the decision with Enter or close the terminal, the recall
+still counts and the wait restarts. A wrong value resets the box to zero.
+A correct value alone keeps your current box. Neither earns a promotion
+or reveals the answer. For example, if you enter `8d`, skip the decision
+and immediately retry with the correct `7d`, that retry is practice and
+the earlier miss stays in your history.
+
+Only interactive practice writes `~/.gaius/practice.sqlite3`. Existing
+preview users retain their earlier history file if present. A problem
+is identified by the checkout root, file, resource, field and the two
+normalized quantities. Subdirectories of a checkout share one history.
+A different committed answer starts a fresh history. The log stores
+timestamps, correctness for each response, delay eligibility and the
+resulting Leitner box. `gaius practice --report` shows attempts, misses,
+box and next due time without revealing the answer.
 
 The first attempt is practice. Only a delayed check with both answers
-correct advances the box. A miss resets it. A correct early retry
-keeps the box and the previous miss. Each finished attempt restarts the
-wait, from one day at boxes 0 and 1 up to 16 days at box 5. Gaius uses the
-local clock and serializes grading so concurrent attempts cannot both claim
-the same delayed check. Reading Git, scan results or outside help is
-invisible to this log. Skip an answer you looked up. A score on a repeated
-exercise alone cannot establish operational competence.
+correct advances the box. A miss resets it. The wait ranges from one day
+at boxes 0 and 1 to 16 days at box 5. Gaius uses the local clock. If you
+submit a new value for the same problem in another terminal, the earlier
+terminal can no longer grade its decision.
+
+Reading Git, scan results or outside help is invisible to this log.
+Skip a value you looked up. A score on a repeated exercise alone cannot
+establish operational competence.

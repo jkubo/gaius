@@ -15,7 +15,9 @@ import pytest
 
 from gaius import _core
 from gaius.change_review import changes, config, memory
-from gaius.change_review.practice import _challenge, _item, record, report
+from gaius.change_review.practice import (
+    _challenge, _item, record_decision, record_recall, report,
+)
 
 
 def manifest(value, name="orchid"):
@@ -302,15 +304,24 @@ def test_concurrent_attempts_cannot_both_take_delayed_credit(repo, monkeypatch):
     item = _item(repo, change)
     now = 1_800_000_000
     monkeypatch.setattr("time.time", lambda: now)
-    assert record(path, item, now, False, True) == (False, 0)
+    first = record_recall(path, item, now, False)
+    assert record_decision(path, item, first, True) == (False, 0)
     now += 86400
     with ThreadPoolExecutor(2) as pool:
-        outcomes = list(pool.map(lambda _: record(path, item, now, True, True), range(2)))
-    assert sorted(outcomes) == [(False, 1), (True, 1)]
+        older, newer = sorted(pool.map(lambda _: record_recall(path, item, now, True), range(2)))
+    with pytest.raises(changes.ScanError, match="no longer current"):
+        record_decision(path, item, older, True)
+    assert record_decision(path, item, newer, True) == (False, 0)
     state, = report(path, repo, [change])
-    assert (state["attempts"], state["misses"], state["box"]) == (3, 1, 1)
+    assert (state["attempts"], state["misses"], state["box"]) == (3, 1, 0)
     now += 86400
-    assert record(path, item, now, True, False) == (True, 0)
+    attempt = record_recall(path, item, now, True)
+    assert record_decision(path, item, attempt, True) == (True, 1)
+    with pytest.raises(changes.ScanError, match="no longer current"):
+        record_decision(path, item, attempt, True)
+    now += 86400
+    attempt = record_recall(path, item, now, True)
+    assert record_decision(path, item, attempt, False) == (True, 0)
 
 
 def test_wrong_action_resets_box_and_cancel_reveals_nothing(repo, cli, monkeypatch, capsys):
@@ -640,7 +651,7 @@ def test_human_answers_are_exact_and_typed():
         assert _answer(key, text) is None
 
 
-def test_skip_before_or_after_recall_is_neutral(cli, monkeypatch):
+def test_skip_before_recall_is_neutral(cli, monkeypatch):
     now = 1_800_000_000
     monkeypatch.setattr("time.time", lambda: now)
     path = Path.home() / ".gaius" / "practice.sqlite3"
@@ -651,13 +662,73 @@ def test_skip_before_or_after_recall_is_neutral(cli, monkeypatch):
         now += 3 * 86400
     before = cli("practice", "--report", "--json")
     assert before["items"][0]["box"] == 2
-    for inputs in (["  "], ["21 days", ""], ["wrong units", ""], ["6d", "maybe", ""]):
+    for inputs in (["  "], ["wrong units", ""]):
         output = cli("practice", answers=inputs)
         assert "Skipped" in output and "sets " not in output and "Answer " not in output
         assert before == cli("practice", "--report", "--json")
     result = cli("practice", answers=["six", "144 hours", "n"])
     assert "Delayed check | box 3" in result
     assert "box 0 | recall miss | decision miss" in cli("practice", answers=["?", "?"])
+
+
+@pytest.mark.parametrize("value,misses,box", [("8 days", 1, 0), ("?", 1, 0), ("6d", 0, 2)])
+def test_skipping_decision_keeps_recall_and_restarts_wait(cli, monkeypatch, value, misses, box):
+    now = 1_800_000_000
+    monkeypatch.setattr("time.time", lambda: now)
+    for _ in range(3):
+        cli("practice", answers=["6d", "no"])
+        now += 3 * 86400
+    output = cli("practice", answers=[value, "maybe", ""])
+    assert "Skipped" in output and "sets " not in output and "Answer " not in output
+    state, = cli("practice", "--report", "--json")["items"]
+    assert (state["attempts"], state["misses"], state["box"]) == (4, misses, box)
+    assert state["due"] == now + (2 if box == 2 else 1) * 86400
+    assert f"Practice | box {box}" in cli("practice", answers=["6d", "no"])
+    retry, = cli("practice", "--report", "--json")["items"]
+    assert (retry["attempts"], retry["misses"], retry["box"]) == (5, misses, box)
+    now = retry["due"]
+    assert f"Delayed check | box {box + 1}" in cli("practice", answers=["6d", "no"])
+
+
+@pytest.mark.parametrize("interrupt", [EOFError, KeyboardInterrupt])
+def test_recall_is_durable_before_decision_prompt(repo, cli, monkeypatch, capsys, interrupt):
+    path = Path.home() / ".gaius" / "practice.sqlite3"
+
+    def cancel(prompt):
+        if prompt.startswith("Value"):
+            return "8 days"
+        # A different connection must see the miss even if this process dies here.
+        assert path.exists()
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT recall, decision, box FROM attempts").fetchall() == [(0, None, 0)]
+        raise interrupt
+
+    monkeypatch.setattr("builtins.input", cancel)
+    monkeypatch.setattr(sys, "argv", ["gaius", "practice", "--repo", str(repo)])
+    with pytest.raises(SystemExit, match="2"):
+        _core.main()
+    result = capsys.readouterr()
+    assert "saved" in result.err and "Answer " not in result.out
+    state, = cli("practice", "--report", "--json")["items"]
+    assert (state["attempts"], state["misses"]) == (1, 1)
+
+
+def test_interrupted_history_initialization(cli):
+    path = Path.home() / ".gaius" / "practice.sqlite3"
+    path.parent.mkdir()
+    path.touch(mode=0o600)
+    assert "unseen" in cli("practice", "--report")
+    assert path.stat().st_size == 0
+    assert "recall correct" in cli("practice", answers=["6d", "no"])
+
+
+def test_history_follows_the_worktree_from_a_subdirectory(cli, repo, monkeypatch, capsys):
+    cli("practice", answers=["8 days", ""])
+    monkeypatch.chdir(repo / "orchid")
+    monkeypatch.setattr(sys, "argv", ["gaius", "practice", "--report", "--json"])
+    _core.main()
+    state, = json.loads(capsys.readouterr().out)["items"]
+    assert (state["attempts"], state["misses"]) == (1, 1)
 
 
 def test_environment_words_kinds_and_source_locations(repo, cli):

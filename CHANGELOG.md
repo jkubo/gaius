@@ -12,8 +12,10 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
   to earlier mentions in local memory. Compare an optional resource snapshot,
   recall a setting and apply it to a decision. Delayed practice is recorded
   separately from fact review. The [Quartz incident](examples/quartz/README.md)
-  runs offline. Practice accepts equivalent units and lets you skip either
-  prompt without changing progress.
+  runs offline. Practice accepts equivalent units. You can skip before
+  submitting a value. Once submitted, the recall counts even if you skip
+  the decision. Only a delayed check with both answers correct advances
+  the box.
 
 ## 0.3.0
 

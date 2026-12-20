@@ -29,15 +29,30 @@ Use Python 3.11 or newer. The distribution is **`gaius-memory`**. The
 command and Python import are both `gaius`. The bare PyPI project named
 `gaius` is unrelated.
 
-For the unreleased commands, install this checkout from the directory
-containing `pyproject.toml`. The 0.3.0 package predates these examples.
+### Stable release from PyPI
+
+Install **0.3.0** in a fresh environment and check both entry points.
+
+```sh
+python3 -m venv ~/.venvs/gaius
+. ~/.venvs/gaius/bin/activate
+python -m pip install 'gaius-memory==0.3.0'
+gaius monitor --help
+gaius-hook --help
+```
+
+### Preview from source
+
+`gaius changes` and `gaius practice` are available from source. To try them in a
+separate environment, run these commands from the directory containing
+`pyproject.toml`.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
-gaius monitor --help
-gaius-hook --help
+gaius changes --help
+gaius practice --help
 ```
 
 Find the public source on [GitHub](https://github.com/jkubo/gaius).

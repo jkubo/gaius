@@ -3,7 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
@@ -44,6 +44,13 @@ def _git(repo, *args):
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         raise ScanError("Cannot read local Git history. Check the repo, revisions and clone depth.") from exc
+
+
+def repository_root(repo):
+    """Use one history per checkout, even when invoked in a subdirectory."""
+    # --show-cdup is empty at the root and in a bare repository.
+    up = _git(repo, "rev-parse", "--show-cdup").decode("ascii").strip()
+    return (Path(repo) / up).resolve()
 
 
 def _commit(repo, ref):

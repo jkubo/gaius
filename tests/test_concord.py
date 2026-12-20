@@ -2013,6 +2013,56 @@ def _codex_index(tmp_path, rows):
     return reg
 
 
+def test_hook_mapped_codex_remains_addressable_after_index_ages_out(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    pid = os.getpid()
+    marker = tmp_path / str(pid)
+    monkeypatch.setattr(cc, "PID_MAP_DIR", tmp_path)
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    old = cc._utc_ago(7 * 3600)
+    index = _codex_index(tmp_path, [
+        {"id": "review", "thread_name": "session", "updated_at": old},
+        {"id": "closed", "thread_name": "gone", "updated_at": old},
+    ])
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "codex", "shape": "jsonl", "path": str(index), "liveness": "none"},
+    ])
+    before = index.read_bytes()
+    marker.write_text("review")
+    assert cc._live_sessions("codex") == []  # a different process owns this PID
+    comm = Path(f"/proc/{pid}/comm").read_text().strip()
+    monkeypatch.setattr(cc, "_harness_kind", lambda s: "codex" if s == comm else "")
+    (tmp_path / "999999999").write_text("closed")  # dead process
+    (tmp_path / "not-a-pid").write_text("closed")
+    (row,) = cc._live_sessions("codex")
+    assert row["pid"] == pid and row["sessionId"] == "review"
+    assert cc._resolve_recipient("session", "other")[0] == "review"
+    assert [r["sessionId"] for r in cc._recent_expired()] == ["closed"]
+    os.utime(marker, (1, 1))  # PID reused by a later process of the same kind
+    assert not cc._live_sessions("codex")
+    assert not cc._pid_map_session({}, chain=[pid])
+    assert index.read_bytes() == before
+
+
+def test_append_only_codex_index_uses_newest_record(tmp_path, monkeypatch):
+    stale = cc._utc_ago(7 * 3600)
+    latest = cc._utcnow()
+    index = _codex_index(tmp_path, [
+        {"id": "same", "thread_name": "original", "updated_at": stale},
+        {"id": "same", "thread_name": "renamed", "updated_at": latest},
+        {"id": "same", "thread_name": "outdated", "updated_at": stale},
+        {"id": "same", "thread_name": "corrupt", "updated_at": "unknown"},
+    ])
+    _write_cfg(tmp_path, monkeypatch, [
+        {"name": "codex", "shape": "jsonl", "path": str(index), "liveness": "none"},
+    ])
+    (row,) = cc._live_sessions("codex")
+    assert row["name"] == "renamed"
+
+
 def test_expired_tail_is_capped_and_newest_first(tmp_path, monkeypatch):
     stale = ["2020-01-01T00:00:00Z", "2021-01-01T00:00:00Z",
              "2022-01-01T00:00:00Z", "2023-01-01T00:00:00Z"]

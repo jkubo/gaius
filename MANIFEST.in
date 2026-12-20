@@ -7,3 +7,4 @@ recursive-include examples/quartz *.md *.py *.html *.json *.css *.js *.cjs
 recursive-include skills *.md
 recursive-include hooks *.sh *.json *.py
 recursive-include tests *.py
+include examples/messages/demo.py

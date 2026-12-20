@@ -21,6 +21,13 @@ can look up an old incident, inspect its evidence and correct it before
 relying on it. Optional hooks send selected history to Claude Code or
 Codex. The core works without a model API or background service.
 
+**[Ask another session for a review](docs/concord.md#7-session-messages).**
+Use `gaius messages` to send a question between active Codex and Claude
+Code sessions, wait for a reply and inspect the thread. Try the
+[scripted exchange](examples/messages/demo.py) in a temporary mailbox
+with `python3 -I examples/messages/demo.py` after installing from source.
+No model or shared service is needed for the example.
+
 [Getting started](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md) · [Upgrade from 0.2](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md#upgrade-from-02) · [0.3 release notes](https://github.com/jkubo/gaius/blob/v0.3.0/docs/release-0.3.0.md) · [Changelog](CHANGELOG.md) · [License](https://github.com/jkubo/gaius/blob/v0.3.0/LICENSE)
 
 ## Install
@@ -43,9 +50,9 @@ gaius-hook --help
 
 ### Preview from source
 
-`gaius changes` and `gaius practice` are available from source. To try them in a
-separate environment, run these commands from the directory containing
-`pyproject.toml`.
+To try `gaius changes`, `gaius practice` and `gaius messages`, install
+the checkout in a separate environment. Run these commands from the
+directory containing `pyproject.toml`.
 
 ```sh
 python3 -m venv .venv
@@ -53,6 +60,7 @@ python3 -m venv .venv
 python -m pip install .
 gaius changes --help
 gaius practice --help
+gaius messages --help
 ```
 
 Find the public source on [GitHub](https://github.com/jkubo/gaius).

@@ -17,7 +17,7 @@ instead of defensively re-verifying the whole world every turn.
 
 ---
 
-## The four primitives
+## Coordination tools
 
 ### 1. Claims — advisory leases
 
@@ -100,6 +100,7 @@ on top (registries have no GC):
 | Harness | Source |
 |---------|--------|
 | Claude Code | `~/.claude/sessions/{pid}.json` (`sessionId`, `name`, `status`, …) |
+| Codex (configured below) | `~/.codex/session_index.jsonl` plus an optional hook mapping on Linux |
 | Grok Build | `~/.grok/active_sessions.json` (`session_id`, `pid`, `cwd`); title from per-session `summary.json` when present |
 
 Self-identity for claims: `CLAUDE_CODE_SESSION_ID` / `GROK_SESSION_ID`, else Grok
@@ -174,7 +175,88 @@ handed-off work.
 > terminal). Saturation is surfaced instead by the `gaius-statusline` context-band bar
 > (🟢→🟡→🟠→🔴), which appends `⚑ baton` at ORANGE/RED.
 
-### 7. Mail—message any live session, on any harness
+### 7. Session messages
+
+Use `gaius messages sessions` to find the full ID of the other terminal.
+`gaius messages` and `gaius concord msg` use the same local database.
+For an independent review, send the commit and the path to the brief. Let
+the reviewer choose their tests and reply with a report path. Both sides
+need access to any path they exchange. Files and transcripts stay in place.
+
+Try the [scripted exchange](../examples/messages/demo.py) from a checkout
+with `python3 -I examples/messages/demo.py`. It uses two fictional sessions
+and one disposable mailbox. Watch the receipt change after an explicit
+read. The example contacts no model or shared service.
+
+For example, in a session where the reviewer is named `reviewer`, run
+
+```bash
+gaius messages sessions
+gaius messages send reviewer "Review the commit and scope in review/brief.md"
+gaius messages sent --json
+```
+
+Send and reply accept up to 2,000 characters after trimming surrounding
+whitespace. Longer messages fail before local or shared delivery. For
+longer reviews, send a summary and a path the recipient can access.
+If an older client submits an oversized message to a shared service,
+the receiving client replaces its body with a request to resend.
+
+In the receiving session, use `gaius messages inbox` to preview mail.
+The text views of inbox and sent label shortened previews. Their JSON
+views include each stored body in full.
+`gaius messages read` prints unread messages and records read receipts.
+For a request whose ID starts with `f8aa28bc`, the reviewer can run
+
+```bash
+gaius messages reply f8aa28bc "Report in review/findings.md"
+gaius messages thread f8aa28bc --json
+```
+
+The ID can be a full message ID or a unique prefix of at least eight
+characters. Replies target only the original session ID. If you use the
+older `send --reply-to` syntax, supply the full parent ID so `thread` and
+`wait` can link the reply.
+
+Threads show linked direct messages between the same two sessions in
+time order. By default they show up to 100 recent messages. Use `--limit`
+for 1–500 or `--session` with a full local session ID to inspect from
+another shell.
+Viewing a thread leaves the recipient's unread state alone. Anyone who
+can read this account's mailbox can inspect its history.
+
+**Waiting is opt-in.** An active Codex or Claude Code session can run one
+foreground wait. The default checks the local mailbox for 30 seconds. For
+example, the sender of the request above can wait for its direct reply.
+
+```bash
+gaius messages wait --reply-to f8aa28bc --timeout 60 --json
+```
+
+Omit `--reply-to` to accept any unread direct message. Set `--timeout 0` for
+one local check or choose up to 300 seconds. Add `--pull` with a positive
+timeout to copy incoming mail from a configured shared inbox at most every
+five seconds. Other waits stay local. The result contains only status and
+an ID. Unusual IDs may be omitted. A match exits 0, a timeout exits 3, and
+errors exit 1 or 2. A wait leaves receipts and notices alone. The session
+can then inspect a thread or explicitly read its mail. No process stays
+behind and no idle session is resumed.
+
+**Receipts are local.** `unconfirmed` means no receipt has been observed,
+`notified` means a hook printed a notice, and `read` means the message
+body was printed by the read command. A remote read can remain unconfirmed
+on this machine. `bus_entry_id` identifies the shared entry when available.
+
+If a shared service is configured, sends also go there. Use `--require-bus`
+on send or reply to withhold local delivery unless the service returns
+an entry ID. A timeout
+can leave remote acceptance uncertain. Check the shared history before
+retrying. A server response alone cannot establish persistence after a crash.
+Without that flag, an older server can acknowledge a send without
+returning an ID, and local mail still works during an outage. An isolated
+`--db` never connects to the service.
+
+The original commands remain available.
 
 ```bash
 gaius concord msg send ansible-16 "your PR reverts #772—rebase first"   # roster name
@@ -224,15 +306,30 @@ for broadcasts) lets hooks skip SQLite on the tool calls with no mail. Receipts 
 commit only after the text is printed (at-least-once). The mail phase waits at most 1.5s for
 the write lock, below the hooks' 4s kill; any failure re-rings the doorbell and is logged to
 `~/.gaius/logs/concord-mail.log`, so a busy DB delays a notice and never strands it. Broadcasts are news for an hour; undelivered
-direct mail expires after a day. Mail is local to this box (`sync` does not carry it).
+direct mail expires after a day. With a shared service, `gaius concord sync`
+also pulls remote messages and sends session presence and findings.
 
-**Codex identity.** Codex exports no session env to its tool shells and its registry rows
-carry no pid, so its CLI calls used to land as anonymous `shell-<ppid>`. Its PostToolUse hook
-now records `codex-pid → session-id` (`~/.gaius/concord-pids/`) and `_self_session` walks the
-caller's ancestry to it, so mail sent from Codex has a return address. Identity follows the NEAREST harness process
-above the caller: a Codex launched from Claude's Bash inherits `CLAUDE_CODE_SESSION_ID`, and
-must not send as its parent. Before its first completed tool call a Codex session is
-anonymous (`shell-<ppid>`), and `msg send` says so.
+**Codex identity.** To include the Codex session index, add its entry
+under `concord.harnesses` in `~/.gaius/config.yaml`.
+
+```yaml
+concord:
+  harnesses:
+    - name: codex
+      shape: jsonl
+      path: ~/.codex/session_index.jsonl
+      liveness: none
+```
+
+The newest valid title record wins. Index entries without a process ID
+age out after four hours. On Linux, an external PostToolUse hook can
+record the session ID in `~/.gaius/concord-pids/` under the Codex process
+ID. The package reads these mappings. You supply the hook that writes
+them. The roster also accepts a matching live process even when the title
+is older. Gaius checks the process owner, name and start time before
+using that mapping. A fresh remote registration can supersede an expired
+local record. Without a hook mapping, tools may report an anonymous
+sender. A session waiting for its next prompt stays idle.
 
 ---
 

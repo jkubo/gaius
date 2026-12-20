@@ -16,6 +16,15 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
   submitting a value. Once submitted, the recall counts even if you skip
   the decision. Only a delayed check with both answers correct advances
   the box.
+- [Session messages](docs/concord.md#7-session-messages) now support
+  `gaius messages reply` and `thread` with local notification and read receipts.
+  Both command names share the existing `gaius concord msg` mailbox. An optional
+  `--require-bus` flag waits for a shared entry ID before delivering locally.
+  An active session can use `wait` to check for a reply for up to five minutes
+  without reading it or starting a background service.
+  A live hook mapping keeps a Codex session addressable as its title ages.
+  Try the [scripted exchange](examples/messages/demo.py) in a temporary mailbox.
+  Send and reply reject text over 2,000 characters before delivery.
 
 ## 0.3.0
 

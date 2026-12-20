@@ -214,10 +214,14 @@ gaius messages thread f8aa28bc --json
 ```
 
 The ID can be a full message ID or a unique prefix of at least eight
-characters. Replies target only the original session ID. Threads show
-linked direct messages between the same two sessions, in time order.
-By default they show up to 100 recent messages. Use `--limit` for 1–500
-or `--session` with a full local session ID to inspect from another shell.
+characters. Replies target only the original session ID. If you use the
+older `send --reply-to` syntax, supply the full parent ID so `thread` and
+`wait` can link the reply.
+
+Threads show linked direct messages between the same two sessions in
+time order. By default they show up to 100 recent messages. Use `--limit`
+for 1–500 or `--session` with a full local session ID to inspect from
+another shell.
 Viewing a thread leaves the recipient's unread state alone. Anyone who
 can read this account's mailbox can inspect its history.
 
@@ -318,9 +322,10 @@ concord:
 ```
 
 The newest valid title record wins. Index entries without a process ID
-age out after four hours. On Linux, a configured PostToolUse hook can
+age out after four hours. On Linux, an external PostToolUse hook can
 record the session ID in `~/.gaius/concord-pids/` under the Codex process
-ID. The roster also accepts a matching live process even when the title
+ID. The package reads these mappings. You supply the hook that writes
+them. The roster also accepts a matching live process even when the title
 is older. Gaius checks the process owner, name and start time before
 using that mapping. A fresh remote registration can supersede an expired
 local record. Without a hook mapping, tools may report an anonymous

@@ -988,7 +988,7 @@ from gaius.recentstate import (  # noqa: E402,F401  re-export (Recent State auto
 )
 
 from gaius.concord import (  # noqa: E402,F401  re-export (cross-session coordination, 2026-07-17 — OSS-included)
-    cmd_concord, init_concord,
+    cmd_concord, cmd_messages, init_concord,
 )
 # baton ships as of the v0.2 boundary (reclassified to OSS): it is the author
 # LIBRARY that spin calls, and `cmd_baton` is the tombstone verb pointing at spin.
@@ -1179,6 +1179,7 @@ COMMANDS = {
     "route-suggest":   cmd_route_suggest,
     "reconcile":       cmd_reconcile,
     "concord":         cmd_concord,
+    "messages":        cmd_messages,
     "baton":           cmd_baton,  # tombstone; HITL verb is spin
     "spin":            cmd_spin,
     "ui":              cmd_ui,
@@ -1271,7 +1272,8 @@ def main():
 
     # Search is read-only. Inject opens its own connection only when
     # retrieval is needed, so startup can deliver skills without a migration.
-    if command not in {"completion", "doctor", "inject", "search", "rankd", "explain", "monitor", "domains"}:
+    if command not in {"completion", "doctor", "inject", "search", "rankd", "explain",
+                       "monitor", "domains", "messages"}:
         init_db()
 
     _exit_from_handler(COMMANDS[command](cmd_argv))

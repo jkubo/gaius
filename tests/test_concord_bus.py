@@ -6,6 +6,8 @@ send only the bus could carry; pulled mail is idempotent by the sender's msg_id;
 scratch --db (every test) never touches the cluster."""
 import argparse
 import json
+import os
+from pathlib import Path
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -146,6 +148,85 @@ def test_local_send_survives_bus_outage(bus, capsys):
     assert "local only" in capsys.readouterr().out
 
 
+def test_messages_optional_required_bus_keeps_the_entry_id_and_refuses_unlogged_mail(bus, monkeypatch, capsys):
+    args = ["--db", bus.db, "send", B, "review", "--require-bus", "--json"]
+    assert cc.cmd_messages([*args[:4], "a" * (cc.MSG_BODY_LIMIT + 1), *args[5:]]) == 2
+    assert not bus.sent
+    assert cc.cmd_messages(args) == 0
+    sent = json.loads(capsys.readouterr().out)
+    assert sent["bus_entry_id"] == "entry-1"
+    assert cc.cmd_messages(["--db", bus.db, "thread", sent["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["bus_entry_id"] == "entry-1"
+    with monkeypatch.context() as m:
+        m.setattr(cc, "_bus_send", lambda *a: {})
+        assert cc.cmd_messages(args) == 1
+    bus.close()
+    assert cc.cmd_messages(args) == 1
+    assert len(_rows(bus.db)) == 1
+
+
+@pytest.mark.parametrize("response", [{}, None, [], {"id": ""}])
+def test_legacy_success_without_a_ledger_id_is_not_a_failed_send(bus, monkeypatch, capsys, response):
+    calls = []
+
+    def accept(*args):
+        calls.append(args[3])
+        return response
+
+    monkeypatch.setattr(cc, "_bus_send", accept)
+    for target in (R, B):
+        assert cc.cmd_messages(["--db", bus.db, "send", target, "hello", "--json"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["bus"] == "on the bus" and not result["bus_entry_id"]
+    assert calls == [R, B]
+    assert len(_rows(bus.db)) == 2
+
+
+def test_bus_registration_on_this_host_still_rings(bus, monkeypatch):
+    monkeypatch.setattr(cc, "_live_sessions", lambda: LOCAL[:1])
+    bus.sessions.append(dict(id=B, host=os.uname().nodename, status="active", task="author"))
+    bell = Path(bus.db).parent / "concord-mail" / B
+    assert not bell.exists()
+    assert _send(bus.db, B, "review") == 0
+    assert bell.exists()
+    assert _send(bus.db, R, "remote") == 0
+    assert not (bell.parent / R).exists()
+
+
+def test_recipient_pull_can_win_the_local_insert_race(bus, monkeypatch, capsys):
+    send = cc._bus_send
+
+    def accept_and_pull(*args):
+        response = send(*args)
+        bus.inbox = [{"id": response["id"], "timestamp": cc._utcnow(),
+                      "content": bus.sent[-1]}]
+        assert _pull(bus.db, B) == 1
+        return response
+
+    monkeypatch.setattr(cc, "_bus_send", accept_and_pull)
+    assert cc.cmd_messages(["--db", bus.db, "send", B, "review", "--require-bus", "--json"]) == 0
+    mid = json.loads(capsys.readouterr().out)["id"]
+    assert len(bus.sent) == len(_rows(bus.db)) == 1
+    assert _pull(bus.db, B) == 0
+    assert cc.cmd_messages(["--db", bus.db, "thread", mid, "--json"]) == 0
+    entry, = json.loads(capsys.readouterr().out)
+    assert entry["bus_entry_id"] == "entry-1" and entry["state"] == "unconfirmed"
+
+
+def test_incoming_reply_retains_ledger_reference_and_never_fakes_a_read(bus, capsys):
+    assert _send(bus.db, R, "request") == 0
+    capsys.readouterr()
+    mid = bus.sent[0]["msg_id"]
+    bus.inbox = [{"id": "remote-entry", "timestamp": cc._utcnow(),
+                  "content": {"from": R, "to": A, "message": "answer", "msg_id": "response",
+                              "reply_msg_id": mid}}]
+    assert _pull(bus.db) == 1
+    assert cc.cmd_messages(["--db", bus.db, "thread", mid, "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [row["bus_entry_id"] for row in rows] == ["entry-1", "remote-entry"]
+    assert all(row["state"] == "unconfirmed" for row in rows)
+
+
 def test_unknown_name_still_refused(bus, capsys):
     assert _send(bus.db, "nobody-anywhere", "x") == 1
     assert "no live session" in capsys.readouterr().err
@@ -163,6 +244,26 @@ def _pull(db, sid=A):
         return cc._bus_pull(conn, sid)
     finally:
         conn.close()
+
+
+def test_oversize_never_reaches_a_local_or_shared_recipient(bus, capsys):
+    for target in (B, "remote-worker", "*"):
+        assert _send(bus.db, target, "a" * cc.MSG_BODY_LIMIT + " do not proceed") == 2
+        assert "2000" in capsys.readouterr().err
+    assert not bus.calls and not _rows(bus.db)
+
+
+def test_oversize_from_older_client_is_replaced_in_full(bus):
+    bus.inbox = [
+        {"id": "e1", "timestamp": "2026-10-01T05:00:00Z",
+         "content": {"from": R, "to": A, "message": "go" * 1000 + " only after review"}},
+        {"id": "e2", "timestamp": "2026-10-01T05:00:01Z",
+         "content": {"from": R, "to": A, "message": "next"}},
+    ]
+    assert _pull(bus.db) == 2
+    bodies = {row[0]: row[3] for row in _rows(bus.db)}
+    assert "omitted" in bodies["e1"] and "go" not in bodies["e1"]
+    assert bodies["e2"] == "next" and _pull(bus.db) == 0
 
 
 def test_pull_is_idempotent_and_advances_the_cursor(bus):
@@ -206,6 +307,23 @@ def test_pulled_mail_reaches_the_inbox(bus, capsys):
     assert "read me" in out and "remote-worker" in out
 
 
+def test_wait_only_pulls_when_requested_and_rejects_misaddressed_mail(bus, capsys):
+    args = ["--db", bus.db, "wait", "--json", "--timeout"]
+    bus.inbox = [
+        {"id": "e1", "timestamp": cc._utcnow(),
+         "content": {"from": R, "to": B, "message": "for someone else", "msg_id": "other"}},
+        {"id": "e2", "timestamp": cc._utcnow(),
+         "content": {"from": R, "to": A, "message": "a private body", "msg_id": "mine"}},
+    ]
+    assert cc.cmd_messages([*args, "0"]) == 3
+    assert not bus.calls
+    capsys.readouterr()
+    assert cc.cmd_messages([*args, "3", "--pull"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "unread", "id": "mine"}
+    assert [(method, path) for method, path, *_ in bus.calls] == [("GET", "/chat/inbox")]
+    assert [r[0] for r in _rows(bus.db)] == ["mine"]
+
+
 def test_bus_ts_normalizes_to_local_format():
     assert cc._bus_ts("2026-10-01T05:00:00.123456789Z") == "2026-10-01T05:00:00.123456Z"
     assert cc._bus_ts("2026-10-01T05:00:00Z") == "2026-10-01T05:00:00.000000Z"
@@ -218,6 +336,21 @@ def test_roster_lists_other_hosts_only(bus, capsys):
     remote = [r for r in rows if r.get("remote")]
     assert [r["session_id"] for r in remote] == [R]  # not A (local), not the stale one
     assert remote[0]["harness"] == "bus@hnd-fwd-gpu-01"
+
+
+def test_expired_index_cannot_hide_a_live_bus_reply_address(bus, monkeypatch, capsys):
+    expired = dict(LOCAL[1], liveness="none", updatedAt=cc._utc_ago(7 * 3600))
+    monkeypatch.setattr(cc, "_read_registry", lambda: [LOCAL[0], expired])
+    monkeypatch.setattr(cc, "_live_sessions", lambda harness=None: [LOCAL[0]])
+    bus.sessions.append(dict(id=B, task="long-running", status="active", host="peer"))
+    cc._concord_roster(argparse.Namespace(db=bus.db, json=True))
+    rows = [r for r in json.loads(capsys.readouterr().out) if r["session_id"] == B]
+    assert len(rows) == 1 and rows[0]["live"] and rows[0]["remote"]
+    assert _send(bus.db, B, "review ready") == 0
+    assert [entry["to"] for entry in bus.sent] == [B]
+    bus.sessions[-1]["status"] = "stale"
+    assert _send(bus.db, B, "must stay closed") == 1
+    assert len(bus.sent) == 1
 
 
 def test_scratch_db_never_reaches_the_cluster(tmp_path, monkeypatch):

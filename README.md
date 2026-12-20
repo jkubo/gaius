@@ -13,7 +13,14 @@ sessions repeated that claim, when someone last checked it and whether
 another record conflicts. Check the current queue configuration before
 acting. Several agents may have read the same outdated document.
 
-[Getting started](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md) · [Upgrade from 0.2](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md#upgrade-from-02) · [0.3 release notes](https://github.com/jkubo/gaius/blob/v0.3.0/docs/release-0.3.0.md) · [Changes](https://github.com/jkubo/gaius/blob/v0.3.0/CHANGELOG.md) · [License](https://github.com/jkubo/gaius/blob/v0.3.0/LICENSE)
+**[Ask another session for a review](docs/concord.md#7-session-messages).**
+Use `gaius messages` to send a question between active Codex and Claude
+Code sessions, wait for a reply and inspect the thread. Try the
+[scripted exchange](examples/messages/demo.py) in a temporary mailbox
+with `python3 -I examples/messages/demo.py` after installing from source.
+No model or shared service is needed for the example.
+
+[Getting started](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md) · [Upgrade from 0.2](https://github.com/jkubo/gaius/blob/v0.3.0/docs/getting-started.md#upgrade-from-02) · [0.3 release notes](https://github.com/jkubo/gaius/blob/v0.3.0/docs/release-0.3.0.md) · [Changelog](CHANGELOG.md) · [License](https://github.com/jkubo/gaius/blob/v0.3.0/LICENSE)
 
 ## Install
 
@@ -21,14 +28,28 @@ Use Python 3.11 or newer. The distribution is **`gaius-memory`**. The
 command and Python import are both `gaius`. The bare PyPI project named
 `gaius` is unrelated.
 
+### Stable release from PyPI
+
 Install **0.3.0** in a fresh environment and check both entry points.
+
+```sh
+python3 -m venv ~/.venvs/gaius
+. ~/.venvs/gaius/bin/activate
+python -m pip install 'gaius-memory==0.3.0'
+gaius monitor --help
+gaius-hook --help
+```
+
+### Preview from source
+
+`gaius messages` is available from source. Run these commands from the
+directory containing `pyproject.toml` to try it in a separate environment.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'gaius-memory==0.3.0'
-gaius monitor --help
-gaius-hook --help
+python -m pip install .
+gaius messages --help
 ```
 
 Find the public source on [GitHub](https://github.com/jkubo/gaius).

@@ -5,3 +5,4 @@ recursive-include docs *.md
 recursive-include skills *.md
 recursive-include hooks *.sh *.json *.py
 recursive-include tests *.py
+include examples/messages/demo.py

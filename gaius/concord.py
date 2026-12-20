@@ -38,6 +38,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -45,6 +46,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gaius import concord_checks as checks
+from gaius import message_threads
 
 CONCORD_DB = Path.home() / ".gaius" / "concord.db"
 SESSIONS_DIR = Path.home() / ".claude" / "sessions"
@@ -176,12 +178,12 @@ def _pid_alive(pid):
         return None
 
 
-def init_concord(path=None):
+def init_concord(path=None, *, busy_ms=15000):
     """Open (creating if absent) the sidecar concord DB and ensure the schema."""
     p = Path(path) if path else Path(os.environ.get("GAIUS_CONCORD_DB", "") or CONCORD_DB)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p))
-    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS claims (
@@ -295,6 +297,8 @@ def init_concord(path=None):
             if "duplicate column" not in str(e):
                 raise
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_to ON messages(to_sid, created_at)")
+    conn.execute("CREATE TABLE IF NOT EXISTS msg_bus_entries "
+                 "(msg_id TEXT PRIMARY KEY, entry_id TEXT NOT NULL)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pool_status ON pool_tasks(status)")
     # Migration (2026-10-25): a take is bound to the taking SESSION and carries a lease (the
@@ -591,6 +595,20 @@ def _declared_reader(spec):
             r = _row(ent)
             if r:
                 out.append(r)
+        if name == PID_MAP_KIND and liveness == "none":
+            # Codex appends titles to its index. A rename can be newer than
+            # the first row, and an open thread can outlive its last rename.
+            newest = {}
+            for row in out:
+                sid = row["sessionId"]
+                if sid not in newest or (_parse_ts(row["updatedAt"]) and (
+                        not _parse_ts(newest[sid]["updatedAt"]) or
+                        row["updatedAt"] >= newest[sid]["updatedAt"])):
+                    newest[sid] = row
+            for sid, pid in _mapped_codex_pids().items():
+                if sid in newest:
+                    newest[sid].update(pid=pid, alive=True, liveness="pid")
+            return list(newest.values())
         return out
 
     return read
@@ -860,18 +878,50 @@ def _nearest_harness(chain=None):
     return kind, pids
 
 
+def _mapped_codex_id(pid):
+    """Check the hook's binding against the current Linux process, including PID reuse."""
+    marker = PID_MAP_DIR / str(pid)
+    proc = Path("/proc") / str(pid)
+    try:
+        meta = marker.lstat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > 256:
+            return None
+        if proc.stat().st_uid != os.getuid():
+            return None
+        if _harness_kind((proc / "comm").read_text().strip()) != PID_MAP_KIND:
+            return None
+        # Fields after the last ')' start at state (#3). starttime (#22)
+        # is in clock ticks since boot. Exited processes can linger as zombies.
+        fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+        if fields[0] in {"Z", "X"} or meta.st_mtime < boot + int(fields[19]) / os.sysconf("SC_CLK_TCK"):
+            return None
+        return marker.read_text().strip() or None
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _mapped_codex_pids():
+    """Only consult local PID evidence for an explicitly configured Codex index."""
+    mapped = {}
+    with contextlib.suppress(OSError):
+        for path in PID_MAP_DIR.iterdir():
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", path.name):
+                continue
+            pid = int(path.name)
+            sid = _mapped_codex_id(pid)
+            if sid:
+                mapped[sid] = pid
+    return mapped
+
+
 def _pid_map_session(by_sid, chain=None):
     """(session_id, pid, name) for the nearest ancestor in the hook-written pid map, or
     None. The mapped pid must still be a PID_MAP_KIND process, so a dead or recycled pid
     never resolves to a stale session."""
     for pid in (chain if chain is not None else _ppid_chain()[1:]):
-        try:
-            sid = (PID_MAP_DIR / str(pid)).read_text().strip()
-            with open(f"/proc/{pid}/comm") as fh:
-                comm = fh.read().strip()
-        except OSError:
-            continue
-        if sid and _harness_kind(comm) == PID_MAP_KIND:
+        sid = _mapped_codex_id(pid)
+        if sid:
             j = by_sid.get(sid) or {}
             return sid, pid, j.get("name") or sid[:12]
     return None
@@ -1158,8 +1208,10 @@ def _concord_roster(ns):
     sid_self, _, _ = _self_session()
     # Sessions on other hosts (and pods) that heartbeat the cluster bus. Addressable by
     # `msg send` exactly like local ones.
-    remote = (_bus_sessions(exclude={j.get("sessionId") for j in _read_registry()})
+    remote = (_bus_sessions(exclude={j["sessionId"] for j in sessions})
               if _bus_enabled(ns) else [])
+    live_ids = {j["sessionId"] for j in sessions + remote}
+    expired = [j for j in expired if j["sessionId"] not in live_ids]
     if ns.json:
         def _jrow(j, live):
             return {"pid": j.get("pid"), "session_id": j.get("sessionId"),
@@ -1190,18 +1242,20 @@ def _concord_roster(ns):
               f" ({mix}):")
     for j in sessions:
         mark = "▶" if j.get("sessionId") == sid_self else " "
+        address = f"  {j['sessionId']}" if getattr(ns, "msub", "") == "sessions" else ""
         claims = by_session.get(j.get("sessionId"), [])
         cstr = f"  holds: {', '.join(claims)}" if claims else ""
         h = (j.get("harness") or "?")[:6]
         print(f"  {mark} [{h:<6}] {j.get('name', '?')[:36]:<36} "
               f"{j.get('status', '?'):<8} pid {j.get('pid', 0):<8}"
-              f"{_C['yellow']}{cstr}{_C['reset']}")
+              f"{_C['yellow']}{cstr}{_C['reset']}{address}")
     if remote:
-        print(f"\n  {len(remote)} more on the cluster bus (other hosts):")
+        print(f"\n  {len(remote)} more on the cluster bus:")
         for j in remote:
             where = " · ".join(x for x in (j.get("repo"), j.get("branch")) if x)
+            address = f"  {j['sessionId']}" if getattr(ns, "msub", "") == "sessions" else ""
             print(f"    [{j['harness'][:18]:<18}] {(j.get('name') or j['sessionId'][:12])[:36]:<36} "
-                  f"{j.get('status', '?'):<8} {_C['dim']}{where}{_C['reset']}")
+                  f"{j.get('status', '?'):<8} {_C['dim']}{where}{_C['reset']}{address}")
     if expired:
         print(f"    {_C['dim']}last {len(expired)} expired:{_C['reset']}")
         for j in expired:
@@ -1212,8 +1266,7 @@ def _concord_roster(ns):
                   f"{when}{_C['reset']}")
     # Orphan detection keys on the LIVE set only — a claim whose holder is in the
     # expired tail is precisely an orphan, and must still be reported as one.
-    orphaned = [c for c in live_claims
-                if c["session_id"] not in {j.get("sessionId") for j in sessions}]
+    orphaned = [c for c in live_claims if c["session_id"] not in live_ids]
     for c in orphaned:
         print(f"    {_C['dim']}(claim {c['resource']} held by non-registry session "
               f"{c['holder'] or c['session_id'][:8]} — TTL-governed){_C['reset']}")
@@ -2339,7 +2392,7 @@ def _utc_ago(sec):
         "%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _resolve_recipient(to, self_sid, live=None):
+def _resolve_recipient(to, self_sid, live=None, *, exact=False):
     """'*' / 'all' → broadcast. Otherwise ONE live session, matched by exact session id,
     exact name, case-insensitive name, then session-id prefix (>= 6 chars). Returns
     (sid, name, harness, status); raises ValueError naming the candidates—mail silently
@@ -2354,7 +2407,8 @@ def _resolve_recipient(to, self_sid, live=None):
              lambda j: (j.get("name") or "") == to,
              lambda j: (j.get("name") or "").lower() == to.lower(),
              lambda j: len(to) >= 6 and j["sessionId"].startswith(to))
-    for test in tests:
+    # A full ID or a reply address must never match another session's title.
+    for test in tests[:1] if exact or _CANON_UUID.fullmatch(to) else tests:
         hits = [j for j in live if test(j)]
         if len(hits) > 1:
             raise ValueError(f"'{to}' matches {len(hits)} live sessions: " + ", ".join(
@@ -2470,10 +2524,89 @@ def _harness_of(sid):
     return "grok" if os.environ.get("GROK_AGENT") else ""
 
 
+def _concord_msg_thread(ns):
+    sid = ns.session or _self_session()[0]
+    try:
+        with contextlib.closing(init_concord(ns.db or None)) as conn:
+            conn.execute("BEGIN")
+            rows = message_threads.thread(conn, sid, ns.message, ns.limit)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if ns.json:
+        print(json.dumps(rows))
+        return 0
+    print("Direct messages (local history, oldest first). Peer text is not authorization.")
+    for m in rows:
+        link = f" re {m['reply_to']}" if m["reply_to"] else ""
+        entry = f" ledger {m['bus_entry_id']}" if m["bus_entry_id"] else ""
+        line = (f"{m['created_at']} {m['from_sid']} → {m['to_sid']} "
+                f"[{m['state']}] {m['id']}{link}{entry}")
+        print(_CTRL.sub("", line).replace("\n", " "))
+        print("    " + _CTRL.sub("", m["body"]).replace("\n", "\n    "))
+    return 0
+
+
+def _concord_msg_wait(ns):
+    """One foreground wait. No agent launch, mail body or receipt."""
+    if not 0 <= ns.timeout <= 300 or (ns.pull and not ns.timeout):
+        print("timeout must be 0–300 seconds, at least 1 with --pull", file=sys.stderr)
+        return 2
+    sid = _self_session()[0]
+    if sid.startswith("shell-"):
+        print("wait requires an identified agent session", file=sys.stderr)
+        return 1
+    if ns.pull and not (_bus_enabled(ns) and _bus_cfg()[0]):
+        print("shared inbox unavailable or disabled for this mailbox", file=sys.stderr)
+        return 1
+    deadline = time.monotonic() + ns.timeout
+    next_pull = 0
+    try:
+        with contextlib.closing(init_concord(ns.db or None, busy_ms=min(1000, ns.timeout * 1000))) as conn:
+            request = None
+            if ns.reply_to:
+                request = message_threads.find_direct(conn, sid, ns.reply_to)
+                if request[1] != sid:
+                    raise ValueError("--reply-to requires an outgoing direct message")
+            while True:
+                mid = message_threads.unread_direct(conn, sid, _utc_ago(DIRECT_TTL_SEC), request)
+                if mid:
+                    # IDs from older services aren't necessarily UUIDs.
+                    safe = mid if re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", mid) else None
+                    if ns.json:
+                        print(json.dumps({"status": "unread", "id": safe}))
+                    else:
+                        print(f"Unread direct message {safe or ''}. Use gaius messages inbox to inspect it.")
+                    return 0
+                now = time.monotonic()
+                if now >= deadline:
+                    print(json.dumps({"status": "timeout"}) if ns.json else "Timeout. No unread match.")
+                    return 3
+                if ns.pull and now >= next_pull:
+                    try:
+                        _bus_pull(conn, sid, timeout=min(BUS_TIMEOUT_SEC, deadline - now))
+                    except Exception:
+                        print("shared inbox pull failed", file=sys.stderr)
+                        return 1
+                    next_pull = time.monotonic() + 5
+                    continue
+                time.sleep(min(1, deadline - now))
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except (OSError, sqlite3.Error):
+        print("cannot access the local mailbox", file=sys.stderr)
+        return 1
+
+
 def _concord_msg_send(ns):
     body = (sys.stdin.read() if ns.body == "-" else ns.body or "").strip()
     if not body:
         print(f"{_C['red']}empty message{_C['reset']}", file=sys.stderr)
+        return 2
+    if len(body) > MSG_BODY_LIMIT:
+        print(f"message exceeds {MSG_BODY_LIMIT} characters ({len(body)} received). "
+              "Nothing sent. Shorten the message or link to the report.", file=sys.stderr)
         return 2
     sid, _pid, name = _self_session()
     if sid.startswith("shell-"):
@@ -2481,63 +2614,97 @@ def _concord_msg_send(ns):
               f"({sid}), so replies cannot reach you and a '*' broadcast comes back to you. "
               "In Codex it appears after the session's first completed tool call.",
               file=sys.stderr)
-    bus = _bus_enabled(ns)
+    is_reply = getattr(ns, "msub", "") == "reply"
+    if is_reply:
+        try:
+            with contextlib.closing(init_concord(ns.db or None)) as conn:
+                ns.reply_to, ns.to, recipient = message_threads.find_direct(conn, sid, ns.message)
+            if recipient != sid or ns.to in {"*", "all"}:
+                raise ValueError("reply requires an incoming direct message")
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    bus = _bus_enabled(ns) and bool(_bus_cfg()[0])
+    required = getattr(ns, "require_bus", False)
+    if required and not bus:
+        print("required bus unavailable or disabled for this mailbox", file=sys.stderr)
+        return 1
+    local = _live_sessions()
     try:
-        to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid)
+        to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid, local, exact=is_reply)
     except ValueError as e:
         # Nobody on this host by that name: ask the cluster bus, which knows every
         # session on every host that syncs. Ambiguity and self-addressing stay local errors.
-        remote = _bus_sessions(exclude={j.get("sessionId") for j in _read_registry()}) \
+        remote = _bus_sessions(exclude={j["sessionId"] for j in local}) \
             if bus and str(e).startswith("no live session") else []
         try:
             if not remote:
                 raise e
-            to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid, live=remote)
+            to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid, remote, exact=is_reply)
         except ValueError as e2:
             print(f"{_C['red']}not sent:{_C['reset']} {e2}", file=sys.stderr)
             return 1
-    if len(body) > MSG_BODY_LIMIT:
-        print(f"warning: message truncated from {len(body)} to {MSG_BODY_LIMIT} chars",
-              file=sys.stderr)
-        body = body[:MSG_BODY_LIMIT]
     mid = str(uuid.uuid4())
     from_harness = _harness_of(sid)
     remote_to = to_harness.startswith(BUS_HARNESS_PREFIX)
-    mirrored = ""
+    mirrored = "local only"
+    entry_id = None
     if bus:
         # Every message goes on the bus, not only cross-host ones (J 2026-10-01: the talk
         # must be visible to him). A same-host recipient also pulls it back from the bus;
         # msg_id makes that a no-op (INSERT OR IGNORE on the same id).
         try:
-            _bus_send(sid, name, from_harness, to_sid, body, mid, ns.urgent, ns.reply_to)
+            result = _bus_send(sid, name, from_harness, to_sid, body, mid, ns.urgent, ns.reply_to)
+            # Older services acknowledge with an empty 2xx. Only the explicit
+            # ledger mode requires an entry ID. Treating a successful POST as
+            # a failed send invites the user to duplicate an accepted message.
+            entry_id = result.get("id") if isinstance(result, dict) else None
+            if not isinstance(entry_id, str) or not entry_id.strip():
+                entry_id = None
+                if required:
+                    print(f"bus returned no entry ID for {mid}, local delivery withheld",
+                          file=sys.stderr)
+                    return 1
             mirrored = "on the bus"
         except Exception as e:
+            if required:
+                print(f"bus acceptance unconfirmed for {mid}, local delivery withheld", file=sys.stderr)
+                return 1
             if remote_to:  # the bus is the only path to another host: say so, keep nothing
                 print(f"{_C['red']}not sent:{_C['reset']} {to_name} is on another host and "
                       f"the bus is unreachable ({str(e)[:80]})", file=sys.stderr)
                 return 1
             mirrored = "local only (bus unreachable)"
             _mail_log(f"bus mirror failed for {mid}: {str(e)[:120]}")
-    conn = init_concord(ns.db or None)
-    conn.execute(
-        "INSERT INTO messages (id, from_sid, from_name, from_harness, to_sid, to_name, body, "
-        "urgent, reply_to, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (mid, sid, name, from_harness, to_sid, to_name, body, int(ns.urgent),
-         ns.reply_to, _utcnow()))
-    conn.commit()
-    if not remote_to:
-        _ring(conn, to_sid)
-    conn.close()
+    local_notice = not remote_to or to_harness == BUS_HARNESS_PREFIX + os.uname().nodename
+    with contextlib.closing(init_concord(ns.db or None)) as conn:
+        # The recipient may have pulled this same POST into our shared DB
+        # before the HTTP response arrived. Keep its copy and receipts intact.
+        inserted = conn.execute(
+            "INSERT INTO messages (id, from_sid, from_name, from_harness, to_sid, to_name, body, "
+            "urgent, reply_to, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            (mid, sid, name, from_harness, to_sid, to_name, body, int(ns.urgent),
+             ns.reply_to, _utcnow()))
+        if not inserted.rowcount and not conn.execute(
+                "SELECT 1 FROM messages WHERE id=? AND from_sid=? AND to_sid=?",
+                (mid, sid, to_sid)).fetchone():
+            print("message ID collision, check shared history before retrying", file=sys.stderr)
+            return 1
+        if entry_id:
+            conn.execute("INSERT OR IGNORE INTO msg_bus_entries VALUES (?,?)", (mid, entry_id))
+        conn.commit()
+        if local_notice:
+            _ring(conn, to_sid)
     if ns.json:
         print(json.dumps({"id": mid, "to_sid": to_sid, "to_name": to_name,
-                          "to_harness": to_harness, "from_sid": sid, "bus": mirrored}))
+                          "to_harness": to_harness, "from_sid": sid, "bus": mirrored,
+                          "bus_entry_id": entry_id}))
         return 0
     dest = "every live session" if to_sid == "*" else f"{to_name} [{to_harness or '?'}]"
     print(f"{_C['green']}✉ sent{_C['reset']} {mid[:8]} → {dest}"
           + (f" · {mirrored}" if mirrored else ""))
-    if remote_to:
-        print(f"  {_C['dim']}via the cluster bus: a review pod picks it up within ~10s; "
-              f"a session at its next sync (about a minute, at its next prompt){_C['reset']}")
+    if not local_notice:
+        print(f"  {_C['dim']}via the cluster bus: the recipient can pull it at its next sync{_C['reset']}")
         return 0
     print(f"  {_C['dim']}lands at its next tool call if working · before it stops if finishing "
           f"a turn · parked: once prompted, at its first tool call or Stop{_C['reset']}")
@@ -2545,6 +2712,13 @@ def _concord_msg_send(ns):
         print(f"  {_C['yellow']}{to_name} is {to_status}{_C['reset']}—no hook fires until "
               f"it gets a prompt; there is no wake path yet")
     return 0
+
+
+def _mail_preview(body, limit):
+    text = _CTRL.sub("", body)
+    if len(text) > limit:
+        text = "[preview] " + text[:limit] + " [...]"
+    return text.replace("\n", "\n    ")
 
 
 def _concord_msg_inbox(ns):
@@ -2570,7 +2744,7 @@ def _concord_msg_inbox(ns):
         state = f"read {_fmt_age(_age_sec(r[7]))} ago" if r[7] else "UNREAD"
         kind = "broadcast" if r[3] == "*" else "direct"
         print(f"  {r[0][:8]} [{kind}{' URGENT' if r[5] else ''}] from {r[1] or r[2][:12]} "
-              f"{_fmt_age(_age_sec(r[6]))} ago · {state}\n    {_CTRL.sub('', r[4])[:300]}")
+              f"{_fmt_age(_age_sec(r[6]))} ago · {state}\n    {_mail_preview(r[4], 300)}")
     return 0
 
 
@@ -2633,7 +2807,7 @@ def _concord_msg_read(ns):
     conn.close()
     if left:
         print(f"{left} more unread: run `gaius concord msg read` again.")
-    print('Reply: `gaius concord msg send <sender-id> "..." --reply-to <msg-id>`')
+    print('Reply with `gaius messages reply`, the message ID and your text.')
     return 0
 
 
@@ -2667,7 +2841,7 @@ def _concord_msg_sent(ns):
                         + (f", read {_fmt_age(_age_sec(r['read_at']))} ago" if r["read_at"] else ", UNREAD")
                         for r in m["receipts"]) or "NOT YET DELIVERED"
         print(f"  {m['id'][:8]} → {'*' if m['to_sid'] == '*' else m['to_name']} "
-              f"({_fmt_age(_age_sec(m['created_at']))} ago): {got}\n    {m['body'][:120]}")
+              f"({_fmt_age(_age_sec(m['created_at']))} ago): {got}\n    {_mail_preview(m['body'], 120)}")
     return 0
 
 
@@ -3011,18 +3185,26 @@ def _bus_pull(conn, sid, timeout=BUS_TIMEOUT_SEC):
         last = e.get("timestamp") or last
         c = e.get("content") or {}
         frm = c.get("from") or ""
-        if not frm or frm == sid:
+        if not frm or frm == sid or c.get("to") not in (sid, "*"):
             continue
-        to = "*" if c.get("to") == "*" else sid
+        to = c["to"]
+        body = c.get("message") or ""
+        if not isinstance(body, str) or len(body) > MSG_BODY_LIMIT:
+            # A clipped instruction can reverse its meaning. Keep the thread
+            # and advance the cursor without exposing a partial instruction.
+            body = f"[Message omitted. Ask the sender to resend within {MSG_BODY_LIMIT} characters.]"
         cur = conn.execute(
             "INSERT OR IGNORE INTO messages (id, from_sid, from_name, from_harness, to_sid, "
             "to_name, body, urgent, reply_to, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (c.get("msg_id") or e.get("id"), frm, c.get("from_name") or "",
-             c.get("from_harness") or "bus", to, "", (c.get("message") or "")[:MSG_BODY_LIMIT],
+             c.get("from_harness") or "bus", to, "", body,
              int(bool(c.get("urgent"))), c.get("reply_msg_id") or "", _bus_ts(e.get("timestamp"))))
         if cur.rowcount:
             got += 1
             ring.add(to)
+            if e.get("id"):
+                conn.execute("INSERT OR IGNORE INTO msg_bus_entries VALUES (?,?)",
+                             (c.get("msg_id") or e["id"], e["id"]))
     conn.execute("INSERT INTO bus_cursors (session_id, since) VALUES (?,?) "
                  "ON CONFLICT(session_id) DO UPDATE SET since = excluded.since", (sid, last))
     conn.commit()
@@ -3523,6 +3705,53 @@ def _concord_handoff(ns):
         _print_spawn(_spawn_successor(skill, sid, handoff_path, os.getcwd()))
 
 
+def _message_actions(parser):
+    actions = parser.add_subparsers(dest="msub", required=True)
+    sessions = actions.add_parser("sessions", help="show session names, IDs and availability")
+    sessions.add_argument("--json", action="store_true")
+    send = actions.add_parser("send", help="write to a session ID, a unique name or '*'")
+    send.add_argument("to")
+    send.add_argument("--reply-to", default="", help="parent message ID")
+    reply = actions.add_parser("reply", help="answer one incoming direct message by ID")
+    reply.add_argument("message")
+    for action in (send, reply):
+        action.add_argument("body", help=f"up to {MSG_BODY_LIMIT} characters, or '-' to read stdin")
+        action.add_argument("--urgent", action="store_true",
+                            help="allow a broadcast to interrupt the end of a turn")
+        action.add_argument("--require-bus", action="store_true",
+                            help="withhold local delivery unless the shared service returns an entry ID")
+    inbox = actions.add_parser("inbox", help="peek at mail without marking it read")
+    inbox.add_argument("--all", action="store_true", help="include read mail")
+    wait = actions.add_parser("wait", help="wait once for an unread direct message ID")
+    wait.add_argument("--reply-to", help="only accept a reply from this outgoing message's recipient")
+    wait.add_argument("--timeout", type=int, default=30, help="0–300 seconds, default 30")
+    wait.add_argument("--pull", action="store_true", help="also poll the configured shared inbox")
+    read = actions.add_parser("read", help="print unread mail and mark it read")
+    sent = actions.add_parser("sent", help="show outgoing mail and local receipts")
+    thread = actions.add_parser("thread", help="inspect a direct conversation without marking it read")
+    thread.add_argument("message", help="message ID or unique prefix of at least 8 characters")
+    for action in (inbox, read, thread):
+        action.add_argument("--session", default="", help="select a local session by full ID")
+    for action in (inbox, read, sent, thread):
+        action.add_argument("--limit", type=int, default=100 if action is thread else 20)
+    for action in (send, reply, inbox, sent, thread, wait):
+        action.add_argument("--json", action="store_true")
+
+
+def _run_messages(ns):
+    return {"sessions": _concord_roster, "send": _concord_msg_send, "reply": _concord_msg_send,
+            "inbox": _concord_msg_inbox, "read": _concord_msg_read, "sent": _concord_msg_sent,
+            "thread": _concord_msg_thread, "wait": _concord_msg_wait}[ns.msub](ns)
+
+
+def cmd_messages(args):
+    """Coordinate work with other sessions through the existing Concord mailbox."""
+    parser = argparse.ArgumentParser(prog="gaius messages", description=cmd_messages.__doc__)
+    parser.add_argument("--db", default="", help="use an isolated mailbox with no network")
+    _message_actions(parser)
+    return _run_messages(parser.parse_args(args))
+
+
 def cmd_concord(args):
     """Local cross-session coordination (Concord P0). Sidecar DB at ~/.gaius/concord.db.
 
@@ -3691,25 +3920,7 @@ def cmd_concord(args):
                      help="which hook is asking; mail notices ONLY when set (see _deliver_now)")
 
     pms = sub.add_parser("msg", help="message live sessions of any harness (claude/codex/grok)")
-    msub = pms.add_subparsers(dest="msub", required=True)
-    pmss = msub.add_parser("send", help="to a roster name, session-id prefix, or '*' (all live)")
-    pmss.add_argument("to")
-    pmss.add_argument("body", help="message text, or '-' to read stdin")
-    pmss.add_argument("--urgent", action="store_true",
-                      help="a broadcast may also refuse its recipients' Stop (direct always may)")
-    pmss.add_argument("--reply-to", default="")
-    pmss.add_argument("--json", action="store_true")
-    pmsi = msub.add_parser("inbox", help="mail to this session (read-only: marks nothing delivered)")
-    pmsi.add_argument("--all", action="store_true", help="include already-delivered mail")
-    pmsi.add_argument("--limit", type=int, default=20)
-    pmsi.add_argument("--session", default="")
-    pmsi.add_argument("--json", action="store_true")
-    pmsr = msub.add_parser("read", help="print unread mail (bodies) and mark it read")
-    pmsr.add_argument("--limit", type=int, default=20)
-    pmsr.add_argument("--session", default="")
-    pmst = msub.add_parser("sent", help="mail this session sent, with delivery receipts")
-    pmst.add_argument("--limit", type=int, default=20)
-    pmst.add_argument("--json", action="store_true")
+    _message_actions(pms)
 
     pdd = sub.add_parser("dedup", help="collapse duplicate findings in the local db (dry run by default)")
     pdd.add_argument("--apply", action="store_true",
@@ -3760,13 +3971,7 @@ def cmd_concord(args):
     if ns.sub == "brief":
         return _concord_brief(ns)
     if ns.sub == "msg":
-        if ns.msub == "send":
-            return _concord_msg_send(ns)
-        if ns.msub == "inbox":
-            return _concord_msg_inbox(ns)
-        if ns.msub == "read":
-            return _concord_msg_read(ns)
-        return _concord_msg_sent(ns)
+        return _run_messages(ns)
     if ns.sub == "sync":
         return _concord_sync(ns)
     if ns.sub == "dedup":

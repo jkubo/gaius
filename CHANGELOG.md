@@ -4,7 +4,9 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.4.0
+
+See the [0.4 release notes](docs/release-0.4.0.md) for examples, upgrade and rollback steps.
 
 ### Added
 

@@ -8,6 +8,14 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
 
 ### Added
 
+- [`gaius changes` and `gaius practice`](docs/changes.md) connect Git changes
+  to earlier mentions in local memory. Compare an optional resource snapshot,
+  recall a setting and apply it to a decision. Delayed practice is recorded
+  separately from fact review. The [Quartz incident](examples/quartz/README.md)
+  runs offline. Practice accepts equivalent units. You can skip before
+  submitting a value. Once submitted, the recall counts even if you skip
+  the decision. Only a delayed check with both answers correct advances
+  the box.
 - [Session messages](docs/concord.md#7-session-messages) now support
   `gaius messages reply` and `thread` with local notification and read receipts.
   Both command names share the existing `gaius concord msg` mailbox. An optional

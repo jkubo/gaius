@@ -28,7 +28,8 @@
       ],
       "prov": {
         "path": "docs/review-lifecycle.md",
-        "quote": "promotion already happened at retire time."
+        "quote": "promotion already happened at retire time.",
+        "key": "cc7efc85e34f0995"
       }
     },
     {
@@ -58,7 +59,8 @@
       ],
       "prov": {
         "path": "docs/review-lifecycle.md",
-        "quote": "Confirming one alone leaves the conflict penalty in place."
+        "quote": "Confirming one alone leaves the conflict penalty in place.",
+        "key": "33363e18a8072a21"
       }
     },
     {
@@ -88,7 +90,8 @@
       ],
       "prov": {
         "path": "docs/review-lifecycle.md",
-        "quote": "`--checked` records the operator's attestation."
+        "quote": "`--checked` records the operator's attestation.",
+        "key": "33363e18a8072a21"
       }
     },
     {
@@ -118,7 +121,8 @@
       ],
       "prov": {
         "path": "docs/review-lifecycle.md",
-        "quote": "Ordinary facts have a 90-day half-life."
+        "quote": "Ordinary facts have a 90-day half-life.",
+        "key": "588ece7f47e046ab"
       }
     },
     {
@@ -148,7 +152,8 @@
       ],
       "prov": {
         "path": "docs/quiz.md",
-        "quote": "A miss resets the box to 0."
+        "quote": "A miss resets the box to 0.",
+        "key": "f7f319e5d6ac400b"
       }
     },
     {
@@ -178,7 +183,8 @@
       ],
       "prov": {
         "path": "docs/quiz.md",
-        "quote": "An agent answering the quiz forges the corpus_audit trust anchor"
+        "quote": "An agent answering the quiz forges the corpus_audit trust anchor",
+        "key": "802b41c74079f883"
       }
     },
     {
@@ -208,7 +214,8 @@
       ],
       "prov": {
         "path": "docs/search.md",
-        "quote": "A measured cosine below 0.3 excludes the fact even if keywords or graph edges would otherwise match."
+        "quote": "A measured cosine below 0.3 excludes the fact even if keywords or graph edges would otherwise match.",
+        "key": "058b473f7eea96c5"
       }
     },
     {
@@ -238,7 +245,8 @@
       ],
       "prov": {
         "path": "docs/inject.md",
-        "quote": "To exclude mined facts even for a named domain, use `--corpus-limit 0`."
+        "quote": "To exclude mined facts even for a named domain, use `--corpus-limit 0`.",
+        "key": "2e5a96aa484ed1b3"
       }
     },
     {
@@ -268,7 +276,8 @@
       ],
       "prov": {
         "path": "docs/hard-gates.md",
-        "quote": "The three bundled hooks cannot veto an action."
+        "quote": "The three bundled hooks cannot veto an action.",
+        "key": "df6849765901e2bd"
       }
     },
     {
@@ -363,12 +372,105 @@
         "quote": "An active session can use `wait` to check for a reply for up to five minutes without reading it or starting a background service.",
         "key": "474603d7ab6f5ebd"
       }
+    },
+    {
+      "topic": "0.5.0",
+      "q": "In gaius 0.5.0, what does `gaius deck study` do with a card whose quoted sentence is no longer in its source?",
+      "choices": [
+        {
+          "t": "It holds the card back from study",
+          "ok": true,
+          "why": "The release says `study` holds back any card whose quoted sentence is gone."
+        },
+        {
+          "t": "It shows the card with a warning",
+          "ok": false,
+          "why": "The card is held back, so it is not shown at all, with or without a warning."
+        },
+        {
+          "t": "It deletes the card from the deck",
+          "ok": false,
+          "why": "The source says the card is held back, not that it is removed from the deck."
+        },
+        {
+          "t": "It rewrites the card from the source",
+          "ok": false,
+          "why": "Repairing cards is the job of `update`, not `study`."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "`check` flags cards whose source moved, and `study` holds back any whose quoted sentence is gone.",
+        "key": "6f5344417068fb25"
+      }
+    },
+    {
+      "topic": "0.5.0",
+      "q": "In gaius 0.5.0, what must you supply so that `gaius deck update` can repair flagged cards?",
+      "choices": [
+        {
+          "t": "A corrected quote for each flagged card",
+          "ok": false,
+          "why": "`update` does the repair itself using the model command, so you do not supply corrected quotes."
+        },
+        {
+          "t": "A model command that you name yourself",
+          "ok": true,
+          "why": "The release says `update` repairs flagged cards with a model command that you name."
+        },
+        {
+          "t": "A fresh copy of the starter deck file",
+          "ok": false,
+          "why": "The starter deck is an example deck about Gaius itself, not something `update` needs for repairs."
+        },
+        {
+          "t": "A new changelog release to read from",
+          "ok": false,
+          "why": "New changelog releases lead `update` to write new questions, while repairs apply to flagged cards."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "With a model command that you name, `update` repairs flagged cards and writes questions for new changelog releases.",
+        "key": "6f5344417068fb25"
+      }
+    },
+    {
+      "topic": "0.5.0",
+      "q": "In gaius 0.5.0, `gaius deck update` uses a model to write and repair cards. What check does the marked answer have to pass?",
+      "choices": [
+        {
+          "t": "You must confirm the marked answer by hand before it is saved",
+          "ok": false,
+          "why": "The check described is a second call, not a manual confirmation by you."
+        },
+        {
+          "t": "The first call must give the same marked answer twice in a row",
+          "ok": false,
+          "why": "The check is made by a second call working from the source, not by repeating the first."
+        },
+        {
+          "t": "A second call must reach it without being shown the source",
+          "ok": false,
+          "why": "The second call works from the source, and from nothing else."
+        },
+        {
+          "t": "A second call must reach it using nothing but the source",
+          "ok": true,
+          "why": "The release requires a second call to arrive at the marked answer from the source alone."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "A second call must reach the marked answer from the source alone.",
+        "key": "6f5344417068fb25"
+      }
     }
   ],
   "watch": [
     {
       "path": "CHANGELOG.md",
-      "seen": "0.4.0"
+      "seen": "0.5.0"
     }
   ],
   "retired": []

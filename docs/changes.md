@@ -8,7 +8,7 @@ before promising recovery?
 
 ## Try it with synthetic data
 
-For a browser exercise, download [Quartz](https://github.com/jkubo/gaius/releases/download/v0.4.0/quartz.html)
+For a browser exercise, download [Quartz](https://github.com/jkubo/gaius/releases/download/v0.5.0/quartz.html)
 and open the file locally. Decide whether to replay a late receipt. The
 [builder](../examples/quartz/README.md) uses two real Git commits and
 synthetic Gaius notes. The incident and delivery rules are simulated.

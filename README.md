@@ -183,7 +183,7 @@ also vary access to those Gaius channels as a group. See the
 
 ## More guides
 
-[Spaced review](https://github.com/jkubo/gaius/blob/v0.4.0/docs/quiz.md) · [Temporal knowledge graph](https://github.com/jkubo/gaius/blob/v0.4.0/docs/kg.md) ·
+[Question decks](https://github.com/jkubo/gaius/blob/main/docs/decks.md) · [Spaced review](https://github.com/jkubo/gaius/blob/v0.4.0/docs/quiz.md) · [Temporal knowledge graph](https://github.com/jkubo/gaius/blob/v0.4.0/docs/kg.md) ·
 [Cross-session coordination](https://github.com/jkubo/gaius/blob/v0.4.0/docs/concord.md) · [Session format](https://github.com/jkubo/gaius/blob/v0.4.0/docs/session-jsonl-schema.md) ·
 [Contributing](https://github.com/jkubo/gaius/blob/v0.4.0/CONTRIBUTING.md) · [Security](https://github.com/jkubo/gaius/blob/v0.4.0/SECURITY.md)
 

@@ -1,0 +1,375 @@
+{
+  "name": "Gaius basics",
+  "cards": [
+    {
+      "q": "You run `gaius done` on a session summary. What happens to the facts taken from it?",
+      "topic": "review",
+      "choices": [
+        {
+          "t": "They stay exactly as they were",
+          "ok": true,
+          "why": "`done` only marks the summary reviewed. Facts were promoted earlier, at retire time."
+        },
+        {
+          "t": "They are confirmed as reviewed",
+          "ok": false,
+          "why": "Only `gaius confirm` records a human endorsement of a fact."
+        },
+        {
+          "t": "They are promoted to facts.db",
+          "ok": false,
+          "why": "Promotion happens at retire time, before you review the summary."
+        },
+        {
+          "t": "They wait for a second review",
+          "ok": false,
+          "why": "Facts flow to inject at once. Nothing waits on review."
+        }
+      ],
+      "prov": {
+        "path": "docs/review-lifecycle.md",
+        "quote": "promotion already happened at retire time."
+      }
+    },
+    {
+      "q": "Two facts contradict each other and you confirm the right one. What is still left to do?",
+      "topic": "review",
+      "choices": [
+        {
+          "t": "Reject the inaccurate one",
+          "ok": true,
+          "why": "Rejecting the counterpart clears the active link between the two."
+        },
+        {
+          "t": "Nothing, the conflict is over",
+          "ok": false,
+          "why": "Confirming one side leaves the conflict penalty in place."
+        },
+        {
+          "t": "Confirm the first one again",
+          "ok": false,
+          "why": "A second endorsement does not touch the link to the other claim."
+        },
+        {
+          "t": "Wait seven days for a retry",
+          "ok": false,
+          "why": "Seven days is how long `defer` postpones a claim. It settles nothing."
+        }
+      ],
+      "prov": {
+        "path": "docs/review-lifecycle.md",
+        "quote": "Confirming one alone leaves the conflict penalty in place."
+      }
+    },
+    {
+      "q": "What does adding `--checked` to `gaius confirm` record?",
+      "topic": "review",
+      "choices": [
+        {
+          "t": "That you checked current evidence",
+          "ok": true,
+          "why": "It is your word that you looked. Gaius does not inspect the evidence itself."
+        },
+        {
+          "t": "That Gaius ran a check for you",
+          "ok": false,
+          "why": "Gaius does not run a command from the fact or inspect the evidence."
+        },
+        {
+          "t": "That a second person approved it",
+          "ok": false,
+          "why": "It is one operator's attestation. No second person is involved."
+        },
+        {
+          "t": "That the fact can no longer decay",
+          "ok": false,
+          "why": "A check renews freshness. It does not stop a live claim from ageing."
+        }
+      ],
+      "prov": {
+        "path": "docs/review-lifecycle.md",
+        "quote": "`--checked` records the operator's attestation."
+      }
+    },
+    {
+      "q": "How fast does an ordinary fact lose half its freshness if nobody endorses it again?",
+      "topic": "review",
+      "choices": [
+        {
+          "t": "In 90 days",
+          "ok": true,
+          "why": "Ordinary facts have a 90-day half-life."
+        },
+        {
+          "t": "In 30 days",
+          "ok": false,
+          "why": "That is the half-life of live claims and inferences."
+        },
+        {
+          "t": "In 60 days",
+          "ok": false,
+          "why": "Sixty is the percent of review weight that pending facts keep."
+        },
+        {
+          "t": "In 14 days",
+          "ok": false,
+          "why": "No fact type has a two-week half-life."
+        }
+      ],
+      "prov": {
+        "path": "docs/review-lifecycle.md",
+        "quote": "Ordinary facts have a 90-day half-life."
+      }
+    },
+    {
+      "q": "You miss a question in `gaius quiz`. Which box does it move to?",
+      "topic": "quiz",
+      "choices": [
+        {
+          "t": "Box 0, from whatever box",
+          "ok": true,
+          "why": "A miss resets the box, so the item comes back soon."
+        },
+        {
+          "t": "One box lower than before",
+          "ok": false,
+          "why": "Boxes go up one at a time, but a miss drops all the way."
+        },
+        {
+          "t": "The same box as it was in",
+          "ok": false,
+          "why": "Only a skip leaves the box unchanged."
+        },
+        {
+          "t": "Box 5, where it is parked",
+          "ok": false,
+          "why": "Box 5 holds items you keep getting right."
+        }
+      ],
+      "prov": {
+        "path": "docs/quiz.md",
+        "quote": "A miss resets the box to 0."
+      }
+    },
+    {
+      "q": "Why does `gaius quiz` refuse to run for an agent?",
+      "topic": "quiz",
+      "choices": [
+        {
+          "t": "Its answers count as human review",
+          "ok": true,
+          "why": "A `y` records a human endorsement, so an agent's answer would forge one."
+        },
+        {
+          "t": "Its answers take too long to store",
+          "ok": false,
+          "why": "Speed is not the reason. The answer would be a false endorsement."
+        },
+        {
+          "t": "It cannot read the facts database",
+          "ok": false,
+          "why": "Agents can read facts, and `gaius quiz --report` is open to them."
+        },
+        {
+          "t": "It would see facts marked private",
+          "ok": false,
+          "why": "The quiz draws on the same facts that agents can already search."
+        }
+      ],
+      "prov": {
+        "path": "docs/quiz.md",
+        "quote": "An agent answering the quiz forges the corpus_audit trust anchor"
+      }
+    },
+    {
+      "q": "A fact matches your keywords, but its measured cosine is 0.2. Does `gaius search` return it?",
+      "topic": "search",
+      "choices": [
+        {
+          "t": "No, 0.3 is the floor",
+          "ok": true,
+          "why": "Below that floor a fact is left out, even with a keyword match."
+        },
+        {
+          "t": "Yes, keywords decide it",
+          "ok": false,
+          "why": "Keywords cannot rescue a fact whose measured cosine is under the floor."
+        },
+        {
+          "t": "Yes, but ranked last",
+          "ok": false,
+          "why": "It is excluded, not ranked lower."
+        },
+        {
+          "t": "Only with `--explain`",
+          "ok": false,
+          "why": "`--explain` reports how results were scored. It does not add any."
+        }
+      ],
+      "prov": {
+        "path": "docs/search.md",
+        "quote": "A measured cosine below 0.3 excludes the fact even if keywords or graph edges would otherwise match."
+      }
+    },
+    {
+      "q": "You want `gaius inject` to leave out mined facts, even for a named domain. Which flag does that?",
+      "topic": "inject",
+      "choices": [
+        {
+          "t": "`--corpus-limit 0`",
+          "ok": true,
+          "why": "It allows zero mined facts and leaves the other channels on."
+        },
+        {
+          "t": "`--skills-budget 0`",
+          "ok": false,
+          "why": "That is the default budget for skills. It does not affect facts."
+        },
+        {
+          "t": "`--no-semantic`",
+          "ok": false,
+          "why": "That skips embedding scores. Facts are still ranked by keywords."
+        },
+        {
+          "t": "`--no-rank-cache`",
+          "ok": false,
+          "why": "That bypasses the optional rank worker and changes no selection."
+        }
+      ],
+      "prov": {
+        "path": "docs/inject.md",
+        "quote": "To exclude mined facts even for a named domain, use `--corpus-limit 0`."
+      }
+    },
+    {
+      "q": "A rule is marked as a hard gate in Gaius. Can the bundled hooks stop the action it forbids?",
+      "topic": "gates",
+      "choices": [
+        {
+          "t": "No, they only provide context",
+          "ok": true,
+          "why": "Blocking needs an enforcing hook that you install in your own harness."
+        },
+        {
+          "t": "Yes, they refuse the tool call",
+          "ok": false,
+          "why": "The bundled hooks cannot veto anything."
+        },
+        {
+          "t": "Yes, if the rule matches the task",
+          "ok": false,
+          "why": "A match gets the rule selected and shown. It still blocks nothing."
+        },
+        {
+          "t": "Only when the agent asks first",
+          "ok": false,
+          "why": "Nothing in the bundled hooks waits for a request."
+        }
+      ],
+      "prov": {
+        "path": "docs/hard-gates.md",
+        "quote": "The three bundled hooks cannot veto an action."
+      }
+    },
+    {
+      "topic": "0.4.0",
+      "q": "In gaius 0.4.0, which result in `gaius practice` advances a practice item to the next box?",
+      "choices": [
+        {
+          "t": "A delayed check with both answers correct",
+          "ok": true,
+          "why": "The box advances only when the check is delayed and both the recall and the decision are correct."
+        },
+        {
+          "t": "A delayed check with only the recall correct",
+          "ok": false,
+          "why": "A correct recall alone is not enough, because both answers must be correct."
+        },
+        {
+          "t": "An immediate check with both answers correct",
+          "ok": false,
+          "why": "Correct answers in a check that is not delayed do not advance the box."
+        },
+        {
+          "t": "A delayed check with the decision skipped",
+          "ok": false,
+          "why": "Skipping the decision still counts the submitted recall, but the box needs both answers correct."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "Only a delayed check with both answers correct advances the box.",
+        "key": "474603d7ab6f5ebd"
+      }
+    },
+    {
+      "topic": "0.4.0",
+      "q": "In gaius 0.4.0, what happens if you use `gaius messages reply` with a text of 2,500 characters?",
+      "choices": [
+        {
+          "t": "It is rejected before anything is delivered",
+          "ok": true,
+          "why": "Send and reply both refuse text over 2,000 characters before delivery, so you must shorten it first."
+        },
+        {
+          "t": "It is delivered after being cut to 2,000 characters",
+          "ok": false,
+          "why": "The text is rejected rather than shortened, so no trimmed version arrives."
+        },
+        {
+          "t": "It is delivered in full with a length warning",
+          "ok": false,
+          "why": "The 2,000-character limit blocks delivery and is not just a warning."
+        },
+        {
+          "t": "It is split into several messages and delivered",
+          "ok": false,
+          "why": "Text over the limit is rejected, not divided into smaller messages."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "Send and reply reject text over 2,000 characters before delivery.",
+        "key": "474603d7ab6f5ebd"
+      }
+    },
+    {
+      "topic": "0.4.0",
+      "q": "In gaius 0.4.0 session messages, what does `wait` do when an active session uses it to check for a reply?",
+      "choices": [
+        {
+          "t": "It checks for up to five minutes, leaving the reply unread",
+          "ok": true,
+          "why": "The command only checks for a reply within a five-minute limit and does not read it."
+        },
+        {
+          "t": "It checks for up to five minutes, then marks the reply as read",
+          "ok": false,
+          "why": "The time limit is right, but the check happens without reading the reply."
+        },
+        {
+          "t": "It starts a background service that checks for the reply",
+          "ok": false,
+          "why": "The command works without starting a background service."
+        },
+        {
+          "t": "It checks with no time limit, leaving the reply unread",
+          "ok": false,
+          "why": "The reply does stay unread, but the check lasts five minutes at most."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "An active session can use `wait` to check for a reply for up to five minutes without reading it or starting a background service.",
+        "key": "474603d7ab6f5ebd"
+      }
+    }
+  ],
+  "watch": [
+    {
+      "path": "CHANGELOG.md",
+      "seen": "0.4.0"
+    }
+  ],
+  "retired": []
+}

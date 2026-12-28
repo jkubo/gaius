@@ -4,6 +4,18 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- [`gaius deck`](docs/decks.md) studies a deck of multiple-choice questions and
+  keeps it current. Each card quotes its source. `check` flags cards whose
+  source moved, and `study` holds back any whose quoted sentence is gone. With a
+  model command that you name, `update` repairs flagged cards and writes
+  questions for new changelog releases. A second call must reach the marked
+  answer from the source alone. The [starter deck](examples/decks/gaius.json)
+  covers Gaius itself.
+
 ## 0.4.0
 
 See the [0.4 release notes](docs/release-0.4.0.md) for examples, upgrade and rollback steps.

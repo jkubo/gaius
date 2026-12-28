@@ -12,9 +12,9 @@ Every rule here has cost a real study bank time before:
   * qid is a djb2 of question TEXT, so a duplicate question text is two
     cards sharing one Leitner box.
 
-Optional `prov` binds a card to corpus rows so a fact lifecycle can
-retire or regenerate `why` without touching `q` (touching `q` resets the
-box). This module does not fetch facts; it only checks shape.
+Optional `prov` binds a card to corpus rows or to a quoted file, so the card
+can be retired or repaired without touching `q` (touching `q` resets the
+box). `gaius.decks` does that. This module only checks shape.
 """
 from __future__ import annotations
 

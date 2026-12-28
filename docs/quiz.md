@@ -17,9 +17,8 @@ gaius quiz --report --domain networking
 - It is not a gate in front of `inject`. Facts still inject at `review_state='auto'`.
 - It is not `gaius agent-review`. That verb is queue hygiene and **never** writes
   `confidence_source='human'`.
-- It is not a flashcard app. Question decks are caller-owned. This package
-  ships the scheduler (`gaius.leitner`) and the card *validator* (`gaius.cards`);
-  it does not ship anyone's questions.
+- It is not a flashcard app. It asks about facts. To study a deck of
+  questions, use [`gaius deck`](decks.md). Decks are caller-owned.
 
 ## Box policy
 
@@ -52,4 +51,4 @@ after checking current state.
 `gaius.leitner.qid` hashes question text the same way a typical static HTML
 deck does, so editing `q` deliberately resets that card's box. Bind cards to
 corpus rows with optional `prov.fact_ids` if you want fact rejection to retire
-the card; that wiring lives in the caller, not here.
+the card. [`gaius deck update`](decks.md) does that.

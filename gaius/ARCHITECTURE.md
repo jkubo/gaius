@@ -17,6 +17,7 @@ when extracting more.
 | `review.py` | The human review queue: `load_staged`/`save_staged`, show/next/done/batch/rescan, verdict verbs (`confirm` HUMAN-ONLY), `cmd_quiz`, `cmd_stats`. | `gaius quiz` is the v0.2 Leitner HITL loop (weighted draw; first confirm writes `confidence_source='human'`; repeats only move the box). |
 | `leitner.py` | Pure spaced-repetition scheduler: `qid`, `grade`, `draw`, `item_weight`. No I/O. | Shared by `gaius quiz` and any card deck. Box policy = shipped prep-console weights. |
 | `cards.py` | MCQ card schema + validator (`validate_cards`) + JS renderer. Content-agnostic. | Question text is caller-owned and does not ship. |
+| `decks.py` | `gaius deck`: study a caller-owned deck, flag cards whose quoted source moved, repair them through a caller-named model command. | Reads `facts.db` read-only. Progress in `~/.gaius/decks.sqlite3`. No model by default. |
 | `retire.py` | Session mining (`MINE_*`, `_mine_session`), `cmd_retire`/`cmd_s3_retire`, the index pipeline (`cmd_index`, `process_session`, `write_*_deltas`, `archive_session`), `cmd_harvest`, event-based peer retires (pentagi/ollama/grok/codex). | Every index write path still calls `_core._guard_write_path`. Phase-A split. |
 | `skills.py` | Skill loading/scoring (`load_skills`, `compute_skill_score`), `cmd_skills`, Claude Code stub wiring (`cmd_commands`), `cmd_scaffold_skill`, suggest pipeline. | Phase-A split. |
 | `drift.py` | `cmd_drift` + `_drift_live` — registry drift, live-claims probes, council posting. | Phase-A split. |

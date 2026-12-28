@@ -36,6 +36,7 @@ Commands:
   search      Search active facts using a read-only connection
   changes     Compare committed settings and find earlier mentions in local memory
   practice    Try a recall and decision exercise from a configuration change
+  deck        Study question decks and keep their answers current with the source
   landscape   Run live landscape commands for a domain (cached by TTL)
   skills      List all skills with domain/trigger/gate/line-count
   index       Parse JSONL, build domain index, write deltas and corpus
@@ -1129,9 +1130,15 @@ def cmd_practice(args):
     return run("practice", args)
 
 
+def cmd_deck(args):
+    from gaius.decks import run
+    return run(args)
+
+
 COMMANDS = {
     "changes":    cmd_changes,
     "practice":   cmd_practice,
+    "deck":       cmd_deck,
     "monitor":    cmd_monitor,
     "domains":    cmd_domains,
     "explain":    cmd_explain,
@@ -1265,8 +1272,8 @@ def main():
                         help="Session format (default: claude)")
     parsed = parser.parse_args(global_argv)
 
-    # Repository exercises use neither session directories nor a writable corpus.
-    if command in {"changes", "practice"}:
+    # Repository exercises and decks use neither session directories nor a writable corpus.
+    if command in {"changes", "practice", "deck"}:
         return _exit_from_handler(COMMANDS[command](cmd_argv))
 
     # Resolve sessions directory: flag > env > default

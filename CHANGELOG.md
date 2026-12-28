@@ -4,7 +4,9 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.5.0
+
+See the [0.5 release notes](docs/release-0.5.0.md) for examples, upgrade and rollback steps.
 
 ### Added
 
@@ -15,6 +17,13 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
   questions for new changelog releases. A second call must reach the marked
   answer from the source alone. The [starter deck](examples/decks/gaius.json)
   covers Gaius itself.
+
+### Security
+
+- `uv.lock` moves filelock, transformers, setuptools and opentelemetry-api to
+  releases without their known vulnerabilities. This affects `uv sync` in a
+  source checkout. An existing `pip` environment keeps its packages until you
+  upgrade them.
 
 ## 0.4.0
 

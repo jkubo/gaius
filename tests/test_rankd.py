@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from gaius import _core, facts, landscape, rankd
+from gaius.snapshot import CorpusCache
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "AF_UNIX") or os.name != "posix",
                                 reason="POSIX Unix socket tests")
@@ -111,12 +112,39 @@ def test_round_trip_private_socket_alias_recheck_and_stale_row(corpus, worker, o
         assert audit["fallback"] == "incompatible"
     corpus.execute("UPDATE facts SET review_state='rejected'")
     corpus.commit()
-    assert rankd.cached_rank(corpus, None, opts, audit) is None
-    assert audit["fallback"] == "stale"
-    assert rankd.cached_rank(corpus, None, opts, {}) == []
+    # The worker reloads after each reply, so it may have seen this change already.
+    # If not, it says so once and is current for the next request.
+    audit = {}
+    result = rankd.cached_rank(corpus, None, opts, audit)
+    if result is None:
+        assert audit["fallback"] == "stale"
+        result = rankd.cached_rank(corpus, None, opts, {})
+    assert result == []
     # Even an old valid-looking reply cannot reintroduce a rejected fact.
     monkeypatch.setattr(rankd, "_request", lambda data: replies[0])
     assert rankd.cached_rank(corpus, None, opts, {}) is None
+
+
+def test_change_since_the_last_reload_falls_back(corpus, opts, tmp_path, monkeypatch):
+    """Serve from this process, so that no reload can slip in before the request."""
+    with closing(CorpusCache()) as cache:
+        snap = cache.warm()
+
+        def serve(message):
+            left, right = socket.socketpair()
+            with left, right:
+                left.sendall(rankd._encode(message))
+                rankd._handle(right, cache, snap, rankd._code(), 0, 1)
+                return rankd._read(left, time.monotonic() + 1)
+
+        monkeypatch.setattr(rankd, "_path", lambda: tmp_path)
+        monkeypatch.setattr(rankd, "_request", serve)
+        assert len(rankd.cached_rank(corpus, None, opts, {})) == 1
+        corpus.execute("UPDATE facts SET review_state='rejected'")
+        corpus.commit()
+        audit = {}
+        assert rankd.cached_rank(corpus, None, opts, audit) is None
+        assert audit["fallback"] == "stale"
 
 
 def test_refresh_during_request_even_with_zero_hits(corpus, opts, worker, monkeypatch):

@@ -4,6 +4,7 @@ direct concord unit tests). Born from a real session collision: subsystem:linsto
 vs subsystem:ansible-linstor-registration never collided on the exact-match UNIQUE index."""
 import argparse
 import json
+import os
 import time
 
 import pytest
@@ -221,9 +222,9 @@ def test_release_is_holder_only_and_records_the_reason(tmp_path):
     _, conn = _pool(tmp_path, "t1")
     cc._task_take(conn, 1, "A", 0, "a")
     assert cc._task_release(conn, 1, "not mine", "B") is False
-    assert cc._task_release(conn, 1, "handing to helper", "A") is True
+    assert cc._task_release(conn, 1, "handing to grokus", "A") is True
     row = conn.execute("SELECT status, detail, taken_sid FROM pool_tasks WHERE id=1").fetchone()
-    assert row[0] == "open" and "[released: handing to helper]" in row[1] and row[2] == ""
+    assert row[0] == "open" and "[released: handing to grokus]" in row[1] and row[2] == ""
 
 
 def test_end_session_releases_only_mine_with_one_finding(tmp_path):
@@ -347,7 +348,7 @@ def _published(tmp_path, monkeypatch, accept=HUMAN, **codes):
     db, conn = _pool(tmp_path, "soak readout")
     board = _Board(**codes)
     monkeypatch.setattr(cc, "_tasks_post", board)
-    monkeypatch.setattr(cc, "_seat", lambda: "operator")
+    monkeypatch.setattr(cc, "_seat", lambda: "claudeus")
     monkeypatch.setattr(cc, "BOARD_SYNC_EVERY_SEC", 0)  # every heartbeat syncs
     monkeypatch.setattr(cc, "RELEASE_GRACE_SEC", 0)
     # the detached sync, run in-process on the heartbeat's own connection
@@ -384,7 +385,7 @@ def _holder_board(leases, calls):
     return board
 
 
-def _lease(sid, seat="operator", key=KEY):
+def _lease(sid, seat="claudeus", key=KEY):
     body = {"key": key, "session_id": sid, "ttl_seconds": cc.DEFAULT_TTL_SEC}
     if seat:
         body["seat"] = seat
@@ -453,7 +454,7 @@ def test_tasks_post_never_raises_and_never_follows_a_redirect(monkeypatch):
 def test_only_a_task_with_a_done_check_reaches_the_board(tmp_path, monkeypatch, capsys):
     board = _Board()
     monkeypatch.setattr(cc, "_tasks_post", board)
-    monkeypatch.setattr(cc, "_seat", lambda: "operator")
+    monkeypatch.setattr(cc, "_seat", lambda: "claudeus")
     monkeypatch.setattr(cc, "_bus_enabled", lambda ns: True)  # as for the real DB
     monkeypatch.setenv("GAIUS_CONCORD_DB", str(tmp_path / "c.db"))
     monkeypatch.delenv("GROK_AGENT", raising=False)
@@ -525,9 +526,9 @@ def test_the_key_is_stored_before_the_upsert_so_a_lost_answer_retries_the_same_r
 def test_take_and_release_mirror_by_key_with_the_seat(tmp_path, monkeypatch):
     conn, board, _ = _published(tmp_path, monkeypatch)
     assert cc._task_take(conn, 1, "A", 0, "a", remote=True) is True
-    assert cc._task_release(conn, 1, "handing to helper", "A", remote=True) is True
+    assert cc._task_release(conn, 1, "handing to grokus", "A", remote=True) is True
     assert board.calls == [_lease("A"), ("/tasks/lease/release", {
-        "key": KEY, "session_id": "A", "reason": "handing to helper"})]
+        "key": KEY, "session_id": "A", "reason": "handing to grokus"})]
     assert _pending(conn, 1) == []
     # a shell session has no heartbeat to renew a board lease: its take stays local
     board.calls.clear()
@@ -582,7 +583,7 @@ def test_the_heartbeat_never_waits_on_the_board_and_starts_one_sync_a_minute(
     for _ in range(3):
         assert cc._task_renew(conn, "A", remote=True) == 3
     assert time.monotonic() - t0 < 0.5
-    assert started == [("A", "operator")]  # once a minute, with the seat it found
+    assert started == [("A", "claudeus")]  # once a minute, with the seat it found
     cc._queue_pending(conn, 2, "release", "Z", "x")  # queued since: the next one starts now
     conn.commit()
     cc._task_renew(conn, "A", remote=True)
@@ -618,10 +619,10 @@ def test_the_sync_starts_detached_with_its_seat_and_outside_the_project_tree(
     assert out.returncode == 0 and "--seat" in out.stdout
     seen = []
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: seen.append((argv, kw)))
-    _REAL_SPAWN("A", "helper")
+    _REAL_SPAWN("A", "grokus")
     argv, kw = seen[0]
     assert argv[:3] == [sys.executable, "-c", cc._CLI_CODE] and argv[3:] == [
-        "task", "board-sync", "--session", "A", "--seat", "helper"]
+        "task", "board-sync", "--session", "A", "--seat", "grokus"]
     assert kw["start_new_session"] is True and kw["cwd"] == str(tmp_path)
     assert {kw[k] for k in ("stdin", "stdout")} == {subprocess.DEVNULL}
     assert kw["stderr"].name == str(tmp_path / "logs" / "concord-board-sync.log")
@@ -633,7 +634,7 @@ def test_a_log_that_will_not_open_still_starts_the_sync(tmp_path, monkeypatch):
     (tmp_path / "logs").write_text("")  # a file where the log directory goes
     seen = []
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: seen.append(kw))
-    _REAL_SPAWN("A", "helper")
+    _REAL_SPAWN("A", "grokus")
     assert len(seen) == 1 and seen[0]["stderr"] is subprocess.DEVNULL
 
 
@@ -653,7 +654,7 @@ def test_board_sync_runs_under_the_alarm_one_at_a_time_with_the_seat_it_was_give
     monkeypatch.setenv("GAIUS_CONCORD_DB", str(tmp_path / "c.db"))
     monkeypatch.setattr(cc, "_seat", lambda: "")  # a reparented child finds no harness
     run = threading.Thread(target=cc.cmd_concord, args=(
-        ["task", "board-sync", "--session", "A", "--seat", "helper"],))
+        ["task", "board-sync", "--session", "A", "--seat", "grokus"],))
     with open(str(tmp_path / "c.db") + ".board-lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # another sync is running
         run.start()
@@ -664,7 +665,7 @@ def test_board_sync_runs_under_the_alarm_one_at_a_time_with_the_seat_it_was_give
     assert alarms == [cc.BOARD_SYNC_BUDGET_SEC] * 2  # waiting, then working
     # an ignored or blocked SIGALRM inherited from the parent would void that bound
     assert armed == [(signal.SIGALRM, signal.SIG_DFL), (signal.SIG_UNBLOCK, [signal.SIGALRM])]
-    assert board.calls == [RENEW_A, _lease("A", seat="helper")]
+    assert board.calls == [RENEW_A, _lease("A", seat="grokus")]
 
 
 def test_a_sync_killed_mid_run_keeps_every_answer_it_already_had(tmp_path, monkeypatch):
@@ -865,7 +866,7 @@ def test_every_sync_renews_first_and_a_failing_queued_call_blocks_nothing(
     two = _second(conn, "done")
     three = _keyed(conn, "done", f"{cc.TASKS_REPO}#-6")
     cc._queue_pending(conn, two, "release", "Z", "x")
-    cc._queue_pending(conn, three, "complete", "Z", "ev", "helper")
+    cc._queue_pending(conn, three, "complete", "Z", "ev", "grokus")
     conn.commit()
 
     def failing(path, body, timeout=None):  # every call about task two fails, every time
@@ -879,7 +880,7 @@ def test_every_sync_renews_first_and_a_failing_queued_call_blocks_nothing(
     assert board.paths() == ["/tasks/lease", "/tasks/lease/release", "/tasks/lease",
                              "/tasks/lease/complete"]
     assert "key" not in board.calls[0][1]
-    assert board.calls[2] == _lease("Z", seat="helper", key=f"{cc.TASKS_REPO}#-6")
+    assert board.calls[2] == _lease("Z", seat="grokus", key=f"{cc.TASKS_REPO}#-6")
     assert _pending(conn, three) == [] and len(_pending(conn, two)) == 1
     for _ in range(2):  # still failing: the renew is never starved behind it
         board.calls.clear()
@@ -1731,6 +1732,58 @@ def test_read_grok_registry_from_active_sessions(tmp_path, monkeypatch):
     assert by_id["grok-aaa"]["name"].startswith("grok:")  # no summary.json → fallback
 
 
+def _opencode_db(path, rows):
+    """session_v2 as OpenCode 2.6.7 writes it (the columns read here, plus title/directory)."""
+    import sqlite3
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE session_v2 (id TEXT, parent_id TEXT, title TEXT, directory TEXT, "
+                 "time_updated INT, time_archived INT, time_busy INT, time_idle INT)")
+    conn.executemany("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+
+
+def _only_opencode(tmp_path, monkeypatch, rows):
+    db = tmp_path / "opencode.db"
+    _opencode_db(db, rows)
+    monkeypatch.setenv("GAIUS_OPENCODE_DB", str(db))
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(tmp_path / "no-grok"))
+    monkeypatch.setattr(cc, "SESSIONS_DIR", tmp_path / "no-claude")
+
+
+def test_opencode_sessions_are_live_on_activity_without_title_or_folder(tmp_path, monkeypatch):
+    import json
+    import time
+    now = int(time.time() * 1000)
+    hour = 3600 * 1000
+    title, folder = "attack the login page", "/x/eval-runs/secret-target"
+    _only_opencode(tmp_path, monkeypatch, [
+        ("ses_busy00000001", None, title, folder, now, None, now, now - 5000),
+        ("ses_idle00000002", None, title, folder, now - hour, None, now - 2 * hour, now - hour),
+        ("ses_died00000006", None, title, folder, now - 3 * hour, None, now - 3 * hour, None),
+        ("ses_old000000003", None, title, folder, now - 5 * hour, None, None, None),
+        ("ses_child0000004", "ses_busy00000001", title, folder, now, None, now, None),
+        ("ses_gone00000005", None, title, folder, now, now, None, None),
+    ])
+    live = {j["sessionId"]: j for j in cc._live_sessions()}
+    assert {k: j["status"] for k, j in live.items()} == {
+        "ses_busy00000001": "busy", "ses_idle00000002": "idle", "ses_died00000006": "unknown"}
+    assert live["ses_busy00000001"]["harness"] == "opencode"
+    dump = json.dumps(list(live.values()))
+    assert title not in dump and "secret-target" not in dump
+
+
+def test_unreadable_opencode_db_does_not_blank_the_roster(tmp_path, monkeypatch):
+    import json
+    import os
+    _only_opencode(tmp_path, monkeypatch, [])
+    (tmp_path / "opencode.db").write_text("not a database")
+    active = tmp_path / "active.json"
+    active.write_text(json.dumps([{"session_id": "grok-x", "pid": os.getpid(), "cwd": "/x"}]))
+    monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(active))
+    assert [j["sessionId"] for j in cc._live_sessions()] == ["grok-x"]
+
+
 def test_read_registry_merges_claude_and_grok(tmp_path, monkeypatch):
     import json
     import os
@@ -1999,7 +2052,7 @@ def test_no_config_leaves_builtin_behaviour_identical(tmp_path, monkeypatch):
     monkeypatch.setenv("GAIUS_CONFIG", str(tmp_path / "absent-config.yaml"))
     monkeypatch.setattr(cc, "SESSIONS_DIR", claude_dir)
     monkeypatch.setenv("GAIUS_GROK_ACTIVE_SESSIONS", str(active))
-    assert [a["name"] for a in cc._harness_adapters()] == ["claude", "grok"]
+    assert [a["name"] for a in cc._harness_adapters()] == ["claude", "grok", "opencode", "agy"]
     assert {r["sessionId"]: r["harness"] for r in cc._read_registry()} == {
         "c1": "claude", "g1": "grok"}
 
@@ -2156,18 +2209,18 @@ def test_notify_includes_the_exact_claim_holder(tmp_path):
     on it alone silently drops the single most important target — the sibling holding
     exactly the repo being filed against. This is the bug this test exists for."""
     conn = cc.init_concord(str(tmp_path / "c.db"))
-    cc._try_claim(conn, "subsystem:artifact-api", "A", 0, "sessA", "", 3600)
-    got = cc._notify_targets(conn, "artifact-api", [], "me")
+    cc._try_claim(conn, "subsystem:detonate-api", "A", 0, "sessA", "", 3600)
+    got = cc._notify_targets(conn, "detonate-api", [], "me")
     assert [t["holder"] for t in got] == ["sessA"]
     assert got[0]["shared"] == ["exact"]
 
 
 def test_notify_includes_near_miss_spelling(tmp_path):
     conn = cc.init_concord(str(tmp_path / "c.db"))
-    cc._try_claim(conn, "subsystem:artifact-scanner", "B", 0, "sessB", "", 3600)
-    got = cc._notify_targets(conn, "artifact-api", [], "me")
+    cc._try_claim(conn, "subsystem:detonate-scanner", "B", 0, "sessB", "", 3600)
+    got = cc._notify_targets(conn, "detonate-api", [], "me")
     assert [t["holder"] for t in got] == ["sessB"]
-    assert got[0]["shared"] == ["artifact"]
+    assert got[0]["shared"] == ["detonate"]
 
 
 def test_notify_excludes_unrelated_and_self(tmp_path):
@@ -2175,15 +2228,15 @@ def test_notify_excludes_unrelated_and_self(tmp_path):
     everyone. An unrelated lane, and the publisher's own claim, must stay silent."""
     conn = cc.init_concord(str(tmp_path / "c.db"))
     cc._try_claim(conn, "subsystem:chainwatch", "C", 0, "sessC", "", 3600)
-    cc._try_claim(conn, "subsystem:artifact-api", "me", 0, "myself", "", 3600)
-    assert cc._notify_targets(conn, "artifact-api", [], "me") == []
+    cc._try_claim(conn, "subsystem:detonate-api", "me", 0, "myself", "", 3600)
+    assert cc._notify_targets(conn, "detonate-api", [], "me") == []
 
 
 def test_notify_dedupes_a_session_holding_two_matching_claims(tmp_path):
     conn = cc.init_concord(str(tmp_path / "c.db"))
-    cc._try_claim(conn, "subsystem:artifact-api", "D", 0, "sessD", "", 3600)
-    cc._try_claim(conn, "subsystem:artifact-scanner", "D", 0, "sessD", "", 3600)
-    got = cc._notify_targets(conn, "artifact-api", [], "me")
+    cc._try_claim(conn, "subsystem:detonate-api", "D", 0, "sessD", "", 3600)
+    cc._try_claim(conn, "subsystem:detonate-scanner", "D", 0, "sessD", "", 3600)
+    got = cc._notify_targets(conn, "detonate-api", [], "me")
     assert len(got) == 1 and got[0]["holder"] == "sessD"
 
 
@@ -2191,7 +2244,7 @@ def test_notify_is_empty_without_a_repo(tmp_path):
     """--repo is optional on `finding add`; with nothing to match on, ring nobody
     rather than falling back to a broadcast."""
     conn = cc.init_concord(str(tmp_path / "c.db"))
-    cc._try_claim(conn, "subsystem:artifact-api", "E", 0, "sessE", "", 3600)
+    cc._try_claim(conn, "subsystem:detonate-api", "E", 0, "sessE", "", 3600)
     assert cc._notify_targets(conn, "", [], "me") == []
 
 
@@ -2200,12 +2253,12 @@ def test_notify_severity_gate_and_optout(tmp_path, capsys):
     import argparse
     db = str(tmp_path / "c.db")
     conn = cc.init_concord(db)
-    cc._try_claim(conn, "subsystem:artifact-api", "F", 0, "sessF", "", 3600)
+    cc._try_claim(conn, "subsystem:detonate-api", "F", 0, "sessF", "", 3600)
     conn.close()
 
     def publish(sev, no_notify=False):
         cc._concord_finding_add(argparse.Namespace(
-            db=db, summary="x", files="", severity=sev, repo="artifact-api",
+            db=db, summary="x", files="", severity=sev, repo="detonate-api",
             no_notify=no_notify, json=False))
         return capsys.readouterr().out
 
@@ -2227,7 +2280,7 @@ def test_notify_never_costs_the_finding(tmp_path, capsys):
     try:
         cc._concord_finding_add(argparse.Namespace(
             db=db, summary="survives", files="", severity="major",
-            repo="artifact-api", no_notify=False, json=False))
+            repo="detonate-api", no_notify=False, json=False))
     finally:
         cc._notify_targets = orig
     assert "finding published" in capsys.readouterr().out
@@ -2239,8 +2292,8 @@ def test_notify_never_costs_the_finding(tmp_path, capsys):
 # ── finding expire: open findings close themselves unless someone owns them ─────────
 # J 2026-11-26 ("Findings expire or get an owner"): nothing closed an open finding, so the
 # board held ~2,000 of them behind a newest-N list. An open finding untouched for its
-# severity's TTL (info 7d, minor 14d, major 30d) goes stale; critical, reviewing and unknown
-# severities never do. Every test here fails on the code before `finding expire` existed.
+# severity's TTL (info 7d, minor 14d) goes stale; major, critical, reviewing and unknown
+# severities never do. Major did (30d) until 2026-12-24: the timer had closed 657 unchecked ones.
 
 from datetime import datetime, timedelta, timezone
 
@@ -2282,7 +2335,7 @@ def _snapshot(db):
     return out
 
 
-@pytest.mark.parametrize("sev, days", [("info", 7), ("minor", 14), ("major", 30)])
+@pytest.mark.parametrize("sev, days", [("info", 7), ("minor", 14)])
 def test_finding_expire_each_tier_at_its_ttl_and_not_a_day_before(tmp_path, capsys, sev, days):
     at = cc._utc_ago(days * _DAY)
     early = cc._utc_ago((days - 1) * _DAY)
@@ -2305,9 +2358,9 @@ def test_finding_expire_each_tier_at_its_ttl_and_not_a_day_before(tmp_path, caps
     conn.close()
 
 
-def test_finding_expire_never_touches_critical_reviewing_or_unknown(tmp_path):
+def test_finding_expire_never_touches_serious_reviewing_or_unknown(tmp_path):
     old = cc._utc_ago(400 * _DAY)
-    rows = [("crit", "critical", "open"), ("rev-info", "info", "reviewing"),
+    rows = [("crit", "critical", "open"), ("major", "major", "open"), ("rev-info", "info", "reviewing"),
             ("rev-major", "major", "reviewing"), ("unknown", "urgent", "open"),
             ("blank", "", "open"), ("null-sev", None, "open"),
             ("confirmed", "info", "confirmed"), ("refuted", "info", "refuted"),
@@ -2359,7 +2412,7 @@ def test_finding_expire_dry_run_changes_nothing(tmp_path, capsys):
     before = _snapshot(db)
     assert _expire(db) == 0
     out = capsys.readouterr().out
-    assert "3 of 4 open finding(s) past their TTL" in out and "dry run" in out
+    assert "2 of 4 open finding(s) past their TTL" in out and "dry run" in out
     assert _snapshot(db) == before
 
 
@@ -2367,12 +2420,12 @@ def test_finding_expire_apply_twice_is_idempotent(tmp_path, capsys):
     old = cc._utc_ago(90 * _DAY)
     fresh = cc._utcnow()
     db = _expiry_db(tmp_path, ("old-info", "info", "open", old, old),
-                    ("old-major", "major", "open", old, old),
+                    ("old-minor", "minor", "open", old, old),
                     ("fresh-info", "info", "open", fresh, fresh))
     _expire(db, apply=True)
     after_first = _snapshot(db)
     assert {k: v[0] for k, v in _rows(db).items()} == {
-        "old-info": "stale", "old-major": "stale", "fresh-info": "open"}
+        "old-info": "stale", "old-minor": "stale", "fresh-info": "open"}
     capsys.readouterr()
     _expire(db, apply=True)
     assert "applied: 0 finding(s)" in capsys.readouterr().out
@@ -2418,3 +2471,33 @@ def test_sync_pull_does_not_resurrect_an_expired_finding(tmp_path, _cluster):
     cc._concord_sync(argparse.Namespace(db=db, quiet=True, timeout=4))
     assert _rows(db) == {uid: expired}
     assert _cluster.findings == []
+
+
+# ── Codex: its index keeps the date a thread was named, not the date it last worked ──────
+
+def test_codex_session_is_live_by_its_session_file(tmp_path):
+    """The lead of a graph worked for days while the roster called it gone."""
+    ids = {k: f"01a2baee-0000-7000-8000-00000000000{n}"
+           for n, k in enumerate(("working", "stopped", "fresh", "no-file"))}
+    now, named = time.time(), "2026-01-02T03:04:05.123456789Z"
+    index = [{"id": i, "thread_name": k, "updated_at": named} for k, i in ids.items()]
+    index[2]["updated_at"] = cc._utc_ago(60)          # just named, file older than that
+    path = tmp_path / "session_index.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in index))
+    day = tmp_path / "sessions" / "2026" / "01" / "02"  # the day it began, however long it runs
+    day.mkdir(parents=True)
+    for key, age in (("working", 60), ("stopped", 5 * 3600), ("fresh", 5 * 3600)):
+        f = day / f"rollout-2026-01-02T03-04-05-{ids[key]}.jsonl"
+        f.write_text("{}\n")
+        os.utime(f, (now - age, now - age))
+    unlisted = day / "rollout-2026-01-02T03-04-05-01a2baee-0000-7000-8000-00000000000f.jsonl"
+    unlisted.write_text("{}\n")
+
+    def live(name):
+        rows = cc._declared_reader({"name": name, "shape": "jsonl", "path": str(path),
+                                    "liveness": "none"})()
+        assert [r["name"] for r in rows] == list(ids)  # the file adds no row of its own
+        return {r["name"] for r in rows if cc._registry_live(r)}
+
+    assert live("codex") == {"working", "fresh"}
+    assert live("other") == {"fresh"}                  # another harness keeps its own date

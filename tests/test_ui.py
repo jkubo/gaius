@@ -108,7 +108,8 @@ def vendor_catalogs(isolate, tmp_path, monkeypatch):
             "import os, tomllib\n"
             "from pathlib import Path\n"
             "class Claude:\n    binary = 'claude'\n"
-            "_ADAPTERS = {'grok': object, 'codex': object, 'claude': Claude}\n"
+            "class OpenCode:\n    only_models = {'local-a': 'Local A', 'local-b': 'Local B'}\n"
+            "_ADAPTERS = {'grok': object, 'codex': object, 'claude': Claude, 'opencode': OpenCode}\n"
             "def custom_model_names():\n"
             "    path = Path(os.environ.get('GROK_HOME', '.')) / 'config.toml'\n"
             "    return list(tomllib.loads(path.read_text()).get('model', {})) if path.is_file() else []\n",
@@ -646,7 +647,7 @@ def test_render_typed_fields_and_groups(isolate):
     assert "batch" in text
     assert "name='minting.default_ttl_hours'" in text
     assert "type='number'" in text
-    assert "max='24'" in text
+    assert "max='168'" in text
     assert "min='0.25'" in text
     assert "name='harness.model'" in text
     assert "name='harness.worker'" in text
@@ -724,7 +725,7 @@ def test_save_rejects_ttl_above_max(isolate):
     code, _, body = _call(
         "POST",
         f"/save?token={TOKEN}",
-        body=urlencode({"token": TOKEN, "minting.default_ttl_hours": "48"}),
+        body=urlencode({"token": TOKEN, "minting.default_ttl_hours": "169"}),
     )
     assert code == 400
     assert b"minting.default_ttl_hours" in body
@@ -1290,6 +1291,16 @@ def test_only_the_selected_workers_note_is_visible(isolate):
     assert "data-worker='grok' hidden>" in page
     assert "data-worker='claude' hidden>" in page
     assert "models-note warn" not in page
+
+
+def test_a_worker_with_a_fixed_list_shows_exactly_that_list(isolate):
+    # 2026-12-30: tessera got the opencode worker, and the page said that its model list could not be read.
+    only = ui._load_harness_mod()._ADAPTERS["opencode"].only_models
+    assert only
+    assert [m["value"] for m in ui._models_for_worker("opencode")] == list(only)
+    isolate.write_text(json.dumps({"harness": {"worker": "opencode"}}))
+    _reset_settings_cache()
+    assert "data-worker='opencode'>Models from the table in tessera" in ui.render_form_fields(load_settings())
 
 
 def test_healthy_catalogs_leave_no_warning_on_the_page(isolate):

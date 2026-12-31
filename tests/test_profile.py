@@ -323,6 +323,7 @@ def test_cli_session_start_claude_envelope(tmp_path, monkeypatch):
         [sys.executable, "-m", "gaius.telemetry", "session-start"],
         input=json.dumps({
             "session_id": "sess-cli", "cwd": str(cwd), "source": "startup",
+            "transcript_path": str(home / ".claude/projects/-proj/sess-cli.jsonl"),
         }).encode(),
         env={**os.environ, **env},
         capture_output=True, timeout=30,

@@ -40,9 +40,11 @@ from gaius._core import (
     display_uid,
 )
 from gaius.embed import _embed_via_daemon
+from gaius.context_policy import LIMITS, PromptPolicy, depth, resolve
 from gaius.evidence import cross_agent_support, evidence_label, evidence_summary, freshness_factor, review_weight
 from gaius.extract import DECISION_KEYWORDS, has_credential
 from gaius.facts import RETRIEVAL_COLUMNS
+from gaius.trust_gate import trust_filter
 from gaius.scoring import extract_infra_entities
 from gaius.settings import load_settings
 
@@ -703,6 +705,23 @@ def _has_identity_marker(text):
     return any(m in low for m in _WORKER_IDENTITY_MARKERS)
 
 
+def _hook_harness():
+    """Who started this `gaius inject`, for its telemetry row. Only a hook says so, and its "claude"
+    or "codex" can be a guess from the shell: that counts when the harness's own variable carries
+    this session's id or the session's file agrees. A hook started with --codex is no guess."""
+    name = os.environ.get("GAIUS_HOOK_HARNESS", "") if os.environ.get("GAIUS_HOOK_ACTIVE") == "1" else ""
+    sid = os.environ.get("CLAUDE_SESSION_ID", "")   # every adapter puts the payload's id here
+    own = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID"}.get(name)
+    if (own is None or (sid and os.environ.get(own) == sid)
+            or name == os.environ.get("GAIUS_HOOK_DECLARED") == "codex"):
+        return name
+    try:
+        from gaius.harness_names import of_session
+        return of_session(sid)
+    except Exception:
+        return ""
+
+
 def _control_plane_policy_override():
     """Deployment-specific policy text, or "". Same shape as _worker_preamble():
     an operator names the worker tier (which CLI, which command, what is NOT it)
@@ -728,7 +747,7 @@ def _emit_gyre_default_policy():
     the harness's own subagent tools — which run on the control plane's model and
     budget (2026-09-05).
     """
-    if not load_settings().get("gyre_default"):
+    if not load_settings().get("gyre_default") or os.environ.get("GAIUS_MODE") == "memory":
         return
     print()
     print("## Control plane policy")
@@ -794,6 +813,7 @@ def _corpus_entries(conn, domain, task, *, ids=None, stats=None):
         SELECT {", ".join(RETRIEVAL_COLUMNS)}
         FROM facts WHERE tombstoned_at IS NULL AND (outcome IS NULL OR outcome != 'rejected')
           AND (review_state IS NULL OR review_state != 'rejected')
+          AND {trust_filter({r[1] for r in conn.execute("PRAGMA table_info(facts)")})}
     """
     params = ()
     if domain:
@@ -858,7 +878,7 @@ def _admitted(policy, fact, now):
 
 
 def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, policy,
-                in_bootstrap=False, snapshot=None):
+                in_bootstrap=False, snapshot=None, context_policy="classic"):
     """Shared ranking path for direct inject and the optional local rank worker."""
     # Compute TF-IDF scores (and optionally BM25 if --task is given)
     total_docs = len(entries)
@@ -891,6 +911,10 @@ def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, 
             if skill_kw in _task_lower:
                 _active_skill_domains.update(domains)
 
+    prompt = PromptPolicy(context_policy, task) if context_policy != "classic" else None
+    if prompt:
+        atoms = prompt.scope.bm25_terms()
+        task_terms = atoms + task_terms[:128 - len(atoms)]
     # Both scorers use the same tokenization and document population. Count
     # decision and query terms in one pass *before* semantic abstention.
     if snapshot is None:
@@ -901,6 +925,11 @@ def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, 
     entities = extract_infra_entities(task) if task else []
 
     counts = Counter()
+    if prompt:
+        limit = min(limit, prompt.scope.limit)
+    else:
+        limit = min(limit, LIMITS[context_policy])
+    site = prompt.scope.site if prompt else None
     scored_entries = []
     for entry in entries:
         cosine_sim = fact_embedding_map.get(entry["uuid"])
@@ -909,6 +938,11 @@ def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, 
             continue
         if cosine_sim is None:
             counts["no_cosine"] += 1
+        # The document frequencies above still cover the entire screened
+        # corpus. Skip expensive per-row scoring only on a provable scope miss.
+        if site and site not in entry["fact"]["fact_text"].casefold():
+            counts["site_absent"] += 1
+            continue
         tfidf = (snapshot.tfidf[entry["fact_id"]] if snapshot is not None
                  else compute_entry_tfidf_score(entry, doc_freq, total_docs))
         score, bm25 = tfidf, 0.0
@@ -959,13 +993,23 @@ def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, 
         text = _fact_text(entry)
         tokens = estimate_tokens(text)
         priority = score / tokens if tokens > 0 else 0
-        if not in_bootstrap and priority < INJECT_MIN_PRIORITY:
+        # For named controls choose the current revision before the priority
+        # cutoff. Otherwise a shorter, outdated record can replace the winner.
+        if (not in_bootstrap and priority < INJECT_MIN_PRIORITY
+                and not (prompt and prompt.scope.controls)):
             counts["low_priority"] += 1
             continue
         if not _admitted(policy, fact, now):
             counts["policy_filtered"] += 1
             continue
+        strength = None
+        if prompt:
+            strength = prompt.assess(fact, cosine_sim, now)
+            if strength != "strong":
+                counts["weak_match" if strength == "partial" else strength] += 1
+                continue
         scored_entries.append({
+            "strength": strength,
             "entry": entry, "score": score, "tokens": tokens, "priority": priority,
             "text": text, "in_bootstrap": in_bootstrap,
             "signals": {
@@ -975,14 +1019,19 @@ def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, 
                 "domain": domain, "support": support, "cap_factor": score / uncapped if uncapped else 1.0,
             },
         })
-    scored_entries.sort(key=lambda x: x["priority"], reverse=True)
+    scored_entries.sort(key=lambda x: (x["strength"] == "strong", x["priority"]), reverse=True)
+    if prompt:
+        scored_entries = prompt.shortlist(scored_entries, counts)
     injected = []
     hashes = set()
     # Session repeats consume a rank slot. Backfilling would pull in the weak tail.
     for se in scored_entries:
         if len(injected) + counts["session_dedup"] >= limit:
             break
-        if se["tokens"] > budget and not in_bootstrap:
+        if prompt and prompt.scope.controls and not in_bootstrap and se["priority"] < INJECT_MIN_PRIORITY:
+            counts["low_priority"] += 1
+            continue
+        if se["tokens"] > budget and (prompt or not in_bootstrap):
             counts["over_budget"] += 1
             continue
         row = se["entry"]
@@ -993,7 +1042,12 @@ def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, 
         if key in hashes:
             counts["duplicate"] += 1
             continue
+        if prompt and not prompt.admits_slot(se["strength"], se["priority"], row["fact"]["fact_text"]):
+            counts["weak_tail"] += 1
+            continue
         if key in seen:
+            if prompt:
+                hashes.add(key)  # Each distinct repeat consumes only one slot.
             counts["session_dedup"] += 1
             continue
         hashes.add(key)
@@ -1002,6 +1056,10 @@ def _rank_facts(entries, fact_embedding_map, *, task, budget, seen, cap, limit, 
         budget -= se["tokens"]
         if budget <= 0 and not in_bootstrap:
             break
+    if (prompt and prompt.scope.controls and scored_entries
+            and len(injected) + counts["session_dedup"] != len(prompt.scope.controls)):
+        counts["incomplete"] += 1
+        injected = []
     counts.update(pool=total_docs, eligible=len(scored_entries))
     return injected, dict(counts)
 
@@ -1010,19 +1068,26 @@ def _retrieve_facts(parsed, vector, seen, budget, in_bootstrap):
     """Retain session state and all rendering in the caller. Cache corpus math only."""
     start = time.monotonic()
     policy, limit = parsed.fact_policy, parsed.corpus_limit
+    context_policy = getattr(parsed, "context_policy", "classic")
+    maximum, controls = depth(context_policy, parsed.task or "")
+    limit = min(limit, maximum)
+    if context_policy != "classic" and policy == "standard":
+        policy = "uncontested"
     try:
         cap = float(os.getenv("GAIUS_CONFIRMATION_BOOST_CAP", ""))
         if not math.isfinite(cap):
             cap = None
     except ValueError:
         cap = None
-    audit = {"policy": policy, "limit": limit, "budget": budget, "cap": cap,
+    audit = {"policy": policy, "context_policy": context_policy, "limit": limit,
+             "control_count": controls,
+             "requested_limit": parsed.corpus_limit, "budget": budget, "cap": cap,
              "min_priority": INJECT_MIN_PRIORITY, "bootstrap": in_bootstrap,
              "path": "disabled", "screened": 0, "counts": {}, "elapsed_ms": 0}
     if not limit or (not parsed.domain and budget <= 1):
         return [], audit
     opts = dict(task=parsed.task or "", budget=budget, seen=seen,
-                cap=cap, limit=limit, policy=policy)
+                cap=cap, limit=limit, policy=policy, context_policy=context_policy)
     try:
         with closing(init_db(retrieval=True)) as conn:
             vector = vector if HAS_SQLITE_VEC else None
@@ -1085,8 +1150,13 @@ def cmd_inject(args):
                         help="Maximum facts per turn (0 disables mined facts only)")
     parser.add_argument("--fact-policy", choices=("standard", "uncontested", "checked"),
                         help="Exclude conflicts and failed checks with uncontested, require a dated pass with checked")
+    parser.add_argument("--context-policy", choices=tuple(LIMITS),
+                        help="Mined notes only. Preview a client policy or restore classic selection")
     parser.add_argument("--no-rank-cache", action="store_true", help="Bypass the local rank worker")
     parsed = parser.parse_args(args)
+    parsed.context_policy = resolve(
+        parsed.context_policy, os.environ,
+        prompt=parsed.task_stdin or bool(parsed.task_skill and not parsed.task))
     if parsed.corpus_limit is None:
         raw_limit = os.environ.get("GAIUS_CORPUS_LIMIT", "")
         parsed.corpus_limit = int(raw_limit) if re.fullmatch("[0-8]", raw_limit) else 8
@@ -1637,7 +1707,7 @@ def cmd_inject(args):
             # the higher priority — yet declaration order alone decided who got
             # the pool, because this loop spent it to exhaustion one tier at a
             # time. Measured 2026-08-29 on the task "tessera phantom running
-            # executor pgrep alive false positive": Domain:search (3.09) and
+            # executor pgrep alive false positive": Domain:finint (3.09) and
             # Domain:security (2.24) were injected, while
             # Troubleshooting:tessera-phantom-running-is-four-bugs (18.29) was
             # dropped for want of the 435 tokens they had just spent.
@@ -1777,6 +1847,14 @@ def cmd_inject(args):
         _worker_dropped += len(injected_text) - len(_kept_text)
         injected_text = _kept_text
 
+    # For control groups either deliver the complete surviving evidence or
+    # abstain. The ranking budget only charged the text, not its framing.
+    grouped = bool(audit.get("control_count"))
+    corpus_tokens = sum(se["tokens"] + estimate_tokens(se["evidence"]) + 25 for se in injected)
+    if grouped and injected and (audit["counts"].get("worker_filtered") or corpus_tokens > budget_remaining):
+        audit["counts"]["incomplete"] = 1
+        injected = []
+        corpus_tokens = 0
     _dd_injected_keys.extend(_corpus_key(se["text"]) for se in injected)
     fact_embedding_map = {se["entry"]["uuid"]: se["signals"]["cosine"] for se in injected
                           if se["signals"]["cosine"] is not None}
@@ -1790,7 +1868,7 @@ def cmd_inject(args):
             _prompt_hash = hashlib.sha256((parsed.task or "").encode()).hexdigest()[:12]
             _terms_raw = len(re.sub(r'[^\w\s]', ' ', (parsed.task or "").lower()).split()) if parsed.task else 0
             event_id = log_prompt_event(
-                session_id=os.environ.get("CLAUDE_SESSION_ID", ""),
+                session_id=os.environ.get("CLAUDE_SESSION_ID", ""), harness=_hook_harness(),
                 prompt_hash=_prompt_hash, prompt_len=len(parsed.task or ""),
                 terms_raw=_terms_raw, terms_filtered=len(task_terms) if task_terms else 0,
                 skip_reason="no_match", budget=parsed.budget,
@@ -1815,7 +1893,6 @@ def cmd_inject(args):
     # (the old budget-delta formula double-counted feedback tokens). Corpus
     # entries gain ~25 tokens each in print framing (separator + meta comment
     # + section header), not reflected in se["tokens"].
-    corpus_tokens = sum(se["tokens"] + estimate_tokens(se["evidence"]) + 25 for se in injected)
     text_tokens = sum(estimate_tokens(t) for t in injected_text)
     total_tokens = corpus_tokens + text_tokens + feedback_tokens_used + handoff_tokens_used + skills_tokens
     fb_tag = f" | Memory: {len(injected_feedback)}" if injected_feedback else ""
@@ -1900,7 +1977,7 @@ def cmd_inject(args):
         print(f"---\n<!-- {uuid} | {ts} | score={se['score']:.3f} | priority={se['priority']:.4f} | src={prov}{_inf} | {se['evidence']} -->")
         # Compact format: truncate fact text to reduce token waste
         text = se["text"]
-        if se["entry"].get("is_fact") and len(text) > 300:
+        if not grouped and se["entry"].get("is_fact") and len(text) > 300:
             # Single-line compact: first 280 chars + ellipsis
             text = text[:280].rstrip() + "…"
         print(text)
@@ -1925,7 +2002,7 @@ def cmd_inject(args):
             _top_cos = max(_top_cos, max(_inj_cosines)) if _inj_cosines else _top_cos
 
         event_id = log_prompt_event(
-            session_id=_session_id, prompt_hash=_prompt_hash,
+            session_id=_session_id, harness=_hook_harness(), prompt_hash=_prompt_hash,
             prompt_len=len(parsed.task or ""), terms_raw=_terms_raw,
             terms_filtered=len(task_terms) if task_terms else 0,
             entries_injected=len(injected), memory_files_injected=len(injected_feedback),

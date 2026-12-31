@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -10,8 +11,50 @@ from contextlib import closing
 from pathlib import Path
 
 
+# Typed here because install.sh copies this file alone to ~/.local/bin/gaius_hook_observer.py
+# and hooks load it with runpy without the gaius package. Pinned against harness_names.HARNESSES by test.
+HARNESSES = ("claude", "codex", "grok", "opencode", "agy")
+_OPENCODE_SID = re.compile(r"ses_[0-9A-Za-z]{26}")
+
+
 def units(s):
     return len(s.encode("utf-16-le")) // 2
+
+
+def harness_of(payload, env=None):
+    """Who sent this hook payload: one of HARNESSES, or "" when it does not prove it.
+
+    Only what the payload says, or a variable that carries this very session id. The mere presence
+    of a variable proves nothing: a Codex started from Claude's shell inherits all of Claude's."""
+    env = os.environ if env is None else env
+    if not isinstance(payload, dict):
+        return ""
+    sid = payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId")
+    path = payload.get("transcript_path") or payload.get("transcriptPath")
+    path = path if isinstance(path, str) else ""
+    name = path.rsplit("/", 1)[-1]
+    said = set()
+    if any(k in payload for k in ("sessionId", "toolName", "workspaceRoot")):
+        said.add("grok")        # the only one that spells them so; it sends the others' spelling too
+    if payload.get("turn_id") or (name.startswith("rollout-") and name.endswith(".jsonl")):
+        said.add("codex")
+    if any(k in payload for k in ("conversationId", "rootConversationId", "lastUserInput", "workspacePaths")):
+        said.add("agy")
+    elif "/antigravity-cli/" in path:
+        said.add("agy")
+    if isinstance(sid, str) and sid:
+        if _OPENCODE_SID.fullmatch(sid):
+            said.add("opencode")
+        if "/projects/" in path and name == sid + ".jsonl":
+            said.add("claude")
+        said.update(kind for var, kind in (
+            ("CLAUDE_CODE_SESSION_ID", "claude"),
+            ("CODEX_THREAD_ID", "codex"),
+            ("GROK_SESSION_ID", "grok"),
+            ("OPENCODE_SESSION_ID", "opencode"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "agy"),
+        ) if env.get(var) == sid)
+    return said.pop() if len(said) == 1 else ""
 
 
 def _check_telemetry_file(info):

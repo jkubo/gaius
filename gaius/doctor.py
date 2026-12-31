@@ -24,6 +24,13 @@ def _quantile(samples, fraction):
     return sorted(samples)[math.ceil(len(samples) * fraction) - 1]
 
 
+def reported_status(status):
+    """A row that says error: <reason> is one error. The stored text stays."""
+    if isinstance(status, str) and status.startswith("error:"):
+        return "error"
+    return status
+
+
 def delivery_report(conn, cutoff):
     """Report every outcome. Explicit skips don't dilute retrieval latency."""
     groups = defaultdict(list)
@@ -39,10 +46,11 @@ def delivery_report(conn, cutoff):
         durations, successes = [], []
         inline = verified = clipped = joined = 0
         for status, elapsed, units, cut, gate, end, event_id in rows:
+            status = reported_status(status)
             counts[status] += 1
-            if status in {"ok", "timeout", "no_match", "error", "empty"} and elapsed is not None:
+            if status in {"ok", "delivered", "timeout", "no_match", "error", "empty"} and elapsed is not None:
                 durations.append(elapsed)
-            if status == "ok" and units and end:
+            if status in {"ok", "delivered"} and units and end:
                 inline += 1
                 successes.append(end)
                 verified += bool(gate)

@@ -9,7 +9,17 @@ Event types:
   - tool_events: every tool call (gaius-observe Pre/PostToolUse hooks + MCP
     tool decorator) — args stored only as sha256 hash + redacted compact
     summary; pre/post rows pair on (session_id, args_sha256) and carry
-    file-state + tool_response hashes (BA-1, 2026-08-13)
+    file-state + tool_response hashes (BA-1, 2026-08-13). A `fail` row
+    (PostToolUseFailure) carries the exit code and a short error kind, never
+    the error text. Read them with `gaius actions`. `level` 1 (or empty) is a call the
+    harness made, 2 a command inside one: every count uses level 1. Rows with
+    source='store' come from a harness's own session files, not from a hook
+  - refusals, refusal_coverage: calls that something said no to, written from the
+    session files by gaius_praetorium.harness_rows
+
+`harness` names who a row is about: claude, codex, grok, opencode or agy. Empty means nobody could prove
+it, never "probably Claude". A hook's payload says it (hook_observer.harness_of); for a line of the
+spool, which has only a session id, gaius.harness_names looks the session up.
 
 DB lives at ~/.gaius/telemetry.db (separate from facts.db — no schema coupling).
 GAIUS_TELEMETRY_DB env var overrides the path (tests / sandboxes).
@@ -34,14 +44,21 @@ from pathlib import Path
 # No cycle: gaius/__init__ loads _core (and with it extract) before this body
 # runs, and extract imports nothing from telemetry.
 from gaius.extract import RE_AWS_SECRET_ACCESS_KEY, RE_SECRET_PREFIX
-from gaius.hook_observer import prepare_telemetry_db
+from gaius.harness_names import HARNESSES
+from gaius.hook_observer import harness_of, prepare_telemetry_db
 
 _DB_PATH = Path(os.environ.get("GAIUS_TELEMETRY_DB") or (Path.home() / ".gaius" / "telemetry.db"))
 _SPOOL_PATH = Path(os.environ.get("GAIUS_ENFORCEMENT_SPOOL")
                    or (Path.home() / ".gaius" / "spool" / "enforcement_events.jsonl"))
 _SPOOL_COLS = ("ts", "session_id", "command_hash", "check_name", "result", "skill", "message")
 _conn = None
-_BA1_COLS_OK = True   # set by _init_schema; False => BA-1 migration didn't land
+_BA1_COLS_OK = True   # set by _init_schema; False => the _ADDED_COLS migration didn't land
+# tool_events columns newer than the first schema: BA-1 (2026-08-13), then failures and the
+# harness that made the call (2026-12-28).
+_ADDED_COLS = {"state_sha256": "TEXT", "result_sha256": "TEXT", "call_id": "TEXT",
+               "exit_code": "INTEGER", "error_kind": "TEXT", "harness": "TEXT",
+               "level": "INTEGER"}
+_HARNESS_COLS_OK = set()   # of prompt_events, enforcement_events: those that have the column
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -73,7 +90,8 @@ def _init_schema(conn: sqlite3.Connection):
             tokens_used INTEGER DEFAULT 0,
             budget INTEGER DEFAULT 0,
             top_cosine REAL,                      -- highest cosine in injected set
-            active_skill TEXT                     -- skill active at prompt time
+            active_skill TEXT,                    -- skill active at prompt time
+            harness TEXT                          -- claude | codex | grok | opencode | agy; NULL = unknown
         );
 
         CREATE TABLE IF NOT EXISTS enforcement_events (
@@ -84,7 +102,8 @@ def _init_schema(conn: sqlite3.Connection):
             check_name TEXT,                     -- which rule matched
             result TEXT,                         -- 'allow','block','bypass','soft_deny'
             skill TEXT,                          -- active skill (for bypass audit)
-            message TEXT                         -- block message shown to agent
+            message TEXT,                        -- block message shown to agent
+            harness TEXT                         -- as in prompt_events
         );
 
         CREATE TABLE IF NOT EXISTS injection_facts (
@@ -116,13 +135,38 @@ def _init_schema(conn: sqlite3.Connection):
             args_sha256 TEXT,                     -- sha256 of full canonical-JSON tool_input (pre-redaction)
             args_redacted TEXT,                   -- compact redacted summary of tool_input
             source TEXT DEFAULT 'hook',           -- 'hook' (gaius-observe) | 'mcp' (mcp_server decorator)
-            event TEXT DEFAULT 'pre',             -- 'pre','post'
+                                                  -- | 'store' (read from the harness's session files)
+            event TEXT DEFAULT 'pre',             -- 'pre','post','fail'
             project TEXT,                         -- project hash (sha256(git remote)[:12], from gaius-observe)
             state_sha256 TEXT,                    -- sha256 of file at tool_input.file_path/notebook_path
                                                   -- (pre=before, post=after; 'absent'/'over-cap:<bytes>' sentinels)
             result_sha256 TEXT,                   -- sha256 of canonical-JSON tool_response (post rows)
-            call_id TEXT                          -- harness tool_use_id when provided — exact pre<->post pairing
+            call_id TEXT,                         -- harness tool_use_id when provided — exact pre<->post pairing
                                                   -- (falls back to (session_id, args_sha256) join when NULL)
+            exit_code INTEGER,                    -- as the harness reported it; NULL = not reported, never "0"
+            error_kind TEXT,                      -- fail rows: exit | interrupted | tool_error
+            harness TEXT,                         -- as in prompt_events
+            level INTEGER                         -- 1 or NULL = the harness's call, 2 = a command inside it
+        );
+
+        CREATE TABLE IF NOT EXISTS refusals (
+            harness TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ref TEXT NOT NULL,                    -- call id, or 'turn:<n>' when no call is named
+            ts REAL NOT NULL,
+            refusal TEXT NOT NULL,                -- guard | policy | person | model
+            rule TEXT,
+            UNIQUE (harness, session_id, ref, refusal, ts)
+        );
+
+        -- A sort without an example nobody has seen: its count is "unknown", never 0.
+        CREATE TABLE IF NOT EXISTS refusal_coverage (
+            harness TEXT NOT NULL,
+            refusal TEXT NOT NULL,
+            scanned_at REAL NOT NULL,             -- last complete scan of this harness
+            results_read INTEGER NOT NULL,        -- results its stored sessions hold
+            example_seen INTEGER NOT NULL,        -- 1 = a real example is kept as a test
+            PRIMARY KEY (harness, refusal)
         );
 
         CREATE TABLE IF NOT EXISTS coaching_tips (
@@ -149,9 +193,9 @@ def _init_schema(conn: sqlite3.Connection):
             ts REAL NOT NULL,
             profile_sha256 TEXT NOT NULL,         -- kub0.profile.sha256; digest only
             cwd TEXT,
-            harness TEXT,                         -- claude | grok | praefectus | unknown
+            harness TEXT,                         -- claude | codex | grok | opencode | agy | praefectus | unknown
             model TEXT,
-            source TEXT                           -- hook | wrap | cli
+            source TEXT                           -- hook | wrap | cli | store (hash 'not measured')
         );
         CREATE INDEX IF NOT EXISTS idx_sessprof_ts ON session_profiles(ts);
         CREATE INDEX IF NOT EXISTS idx_sessprof_hash ON session_profiles(profile_sha256);
@@ -167,14 +211,24 @@ def _init_schema(conn: sqlite3.Connection):
     # of a cached connection (the long-lived MCP server never re-inits).
     global _BA1_COLS_OK
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tool_events)").fetchall()}
-    for col in ("state_sha256", "result_sha256", "call_id"):
+    for col, kind in _ADDED_COLS.items():
         if col not in cols:
             try:
-                conn.execute(f"ALTER TABLE tool_events ADD COLUMN {col} TEXT")
+                conn.execute(f"ALTER TABLE tool_events ADD COLUMN {col} {kind}")
             except sqlite3.OperationalError:
                 pass
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tool_events)").fetchall()}
-    _BA1_COLS_OK = {"state_sha256", "result_sha256", "call_id"} <= cols
+    _BA1_COLS_OK = set(_ADDED_COLS) <= cols
+    for table in ("prompt_events", "enforcement_events"):
+        for attempt in (1, 2):
+            if any(r[1] == "harness" for r in conn.execute(f"PRAGMA table_info({table})")):
+                _HARNESS_COLS_OK.add(table)
+                break
+            _HARNESS_COLS_OK.discard(table)
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN harness TEXT")
+            except sqlite3.OperationalError:
+                pass  # the second look decides, as above
     # Seed coaching tips if empty
     count = conn.execute("SELECT COUNT(*) FROM coaching_tips").fetchone()[0]
     if count == 0:
@@ -287,7 +341,27 @@ def _seed_coaching_tips(conn: sqlite3.Connection):
     )
 
 
+def init_store_index(conn: sqlite3.Connection):
+    """One call and one result per call from the session files, however often they are read.
+
+    `post` and `fail` share the second index: a call has one result, the first. Rows from hooks
+    are outside both. Only the sink calls this, never a hook: building an index reads the whole
+    table once."""
+    for name, event in (("call", "="), ("result", "<>")):
+        conn.execute(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS idx_toolev_store_{name} "
+            "ON tool_events(harness, session_id, call_id) "
+            f"WHERE source = 'store' AND event {event} 'pre'")
+
+
 # ── Public API ────────────────────────────────────────────────────────────────
+
+def _harness_col(table: str, harness: str) -> tuple[str, str, tuple]:
+    """(column, placeholder, value) to append to an INSERT; empty when there is nothing to say."""
+    if harness in HARNESSES and table in _HARNESS_COLS_OK:
+        return ", harness", ", ?", (harness,)
+    return "", "", ()
+
 
 def log_prompt_event(
     session_id: str,
@@ -303,18 +377,20 @@ def log_prompt_event(
     budget: int = 0,
     top_cosine: float | None = None,
     active_skill: str = "",
+    harness: str = "",
 ):
     conn = _get_conn()
+    col, mark, value = _harness_col("prompt_events", harness)
     row = conn.execute(
-        """INSERT INTO prompt_events
+        f"""INSERT INTO prompt_events
            (ts, session_id, prompt_hash, prompt_len, terms_raw, terms_filtered,
             skip_reason, entries_injected, memory_files_injected, memory_types,
-            tokens_used, budget, top_cosine, active_skill)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            tokens_used, budget, top_cosine, active_skill{col})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{mark})""",
         (time.time(), session_id, prompt_hash, prompt_len, terms_raw, terms_filtered,
          skip_reason, entries_injected, memory_files_injected,
          json.dumps(memory_types) if memory_types else None,
-         tokens_used, budget, top_cosine, active_skill)
+         tokens_used, budget, top_cosine, active_skill, *value)
     )
     # The parent knows what fit in the envelope. Join its row without
     # extending prompt_events or matching repeated prompts by hash/time.
@@ -337,19 +413,43 @@ def log_enforcement_event(
     result: str,
     skill: str = "",
     message: str = "",
+    harness: str = "",
 ):
     conn = _get_conn()
+    col, mark, value = _harness_col("enforcement_events", harness)
     conn.execute(
-        """INSERT INTO enforcement_events
-           (ts, session_id, command_hash, check_name, result, skill, message)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (time.time(), session_id, command_hash, check_name, result, skill, message)
+        f"""INSERT INTO enforcement_events
+           (ts, session_id, command_hash, check_name, result, skill, message{col})
+           VALUES (?, ?, ?, ?, ?, ?, ?{mark})""",
+        (time.time(), session_id, command_hash, check_name, result, skill, message, *value)
     )
     conn.commit()
 
 
-def ingest_enforcement_spool(path: Path | None = None) -> int:
+def _name_rows(conn, first: int, last: int, sids: set, known: dict | None):
+    """Name the stored lines first..last by their session. A name is an extra: whatever fails here,
+    the rows are in the store already and must not go back into the spool."""
+    try:
+        from gaius.harness_names import of_session
+        names = [((known or {}).get(sid) or of_session(sid, conn), sid) for sid in sids if sid]
+        conn.executemany(
+            "UPDATE enforcement_events SET harness = ? "
+            "WHERE rowid BETWEEN ? AND ? AND session_id = ? AND harness IS NULL",
+            [(name, first, last, sid) for name, sid in names if name])
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def ingest_enforcement_spool(path: Path | None = None, known: dict | None = None) -> int:
     """Move spooled enforcement events into enforcement_events; returns rows ingested.
+
+    The gates do not say which harness asked them, so it is looked up by session id, after the rows
+    are stored: that takes time, and a stop meanwhile costs the name and not the row. `known` holds
+    the ids the caller can name already.
 
     The spool is the hooks' append-only hand-off (see the module docstring). Writers append
     one whole line under flock(LOCK_EX); this takes the same lock only long enough to read
@@ -414,6 +514,8 @@ def ingest_enforcement_spool(path: Path | None = None) -> int:
             """INSERT INTO enforcement_events
                (ts, session_id, command_hash, check_name, result, skill, message)
                VALUES (?, ?, ?, ?, ?, ?, ?)""", rows)
+        # One transaction, so nobody else's row is between them.
+        last = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
         conn.commit()
     except Exception:
         try:  # put them back for the next run; best-effort
@@ -427,6 +529,8 @@ def ingest_enforcement_spool(path: Path | None = None) -> int:
         except OSError:
             pass
         return 0
+    if "enforcement_events" in _HARNESS_COLS_OK:
+        _name_rows(conn, last - len(rows) + 1, last, {r[1] for r in rows}, known)
     return len(rows)
 
 
@@ -491,7 +595,10 @@ def log_skill_injection(session_id: str, skills: list):
 # token/credential patterns AND sensitive-key-name masking BEFORE storage —
 # when in doubt, redact.
 
-_REDACT_MAX = 600          # chars of redacted summary kept
+# Chars of redacted summary kept. 600 cut 46% of a month's calls, 4,000 cuts 5% (2026-12-28,
+# 52,872 calls). Only the call row needs the full command: its result row repeats the same args.
+_REDACT_MAX = 4000
+_REDACT_MAX_RESULT = 600
 _REDACTED = "[REDACTED]"
 
 _SENSITIVE_KEY_RE = re.compile(
@@ -559,9 +666,8 @@ def _redact_obj(obj):
     return obj
 
 
-def redact_args(tool_input) -> str:
-    """Compact redacted summary of tool_input — safe to store/display."""
-    text = _canonical_json(_redact_obj(tool_input))
+def redact_text(text: str) -> str:
+    """Mask every known credential shape in already-serialised text."""
     for pat in _REDACT_PATTERNS:
         text = pat.sub(
             lambda m: (m.group(1) + "=" + _REDACTED) if (m.lastindex or 0) >= 1
@@ -572,10 +678,42 @@ def redact_args(tool_input) -> str:
     # scrub.py drops on. Plain _REDACTED, because its outer capture group would
     # make the key-keeping lambda above echo the token itself. Runs after the
     # private-key block pattern, which needs the BEGIN header intact.
-    text = RE_SECRET_PREFIX.sub(_REDACTED, text)
-    if len(text) > _REDACT_MAX:
-        text = text[:_REDACT_MAX] + f"…[+{len(text) - _REDACT_MAX} chars]"
+    return RE_SECRET_PREFIX.sub(_REDACTED, text)
+
+
+def redact_args(tool_input, limit: int | None = None) -> str:
+    """Compact redacted summary of tool_input — safe to store/display."""
+    limit = _REDACT_MAX if limit is None else limit
+    text = redact_text(_canonical_json(_redact_obj(tool_input)))
+    if len(text) > limit:
+        text = text[:limit] + f"…[+{len(text) - limit} chars]"
     return text
+
+
+def reported_exit_code(response) -> int | None:
+    """The exit code a result envelope states in a field of its own, else None.
+
+    Printed output is never parsed for one: a program can print anything."""
+    if isinstance(response, dict):
+        for key in ("exit_code", "exitCode"):
+            if type(response.get(key)) is int:
+                return response[key]
+    return None
+
+
+def classify_failure(error, interrupted=False) -> tuple[str, int | None]:
+    """(error_kind, exit_code) from a PostToolUseFailure envelope.
+
+    Claude Code opens a failed command's `error` with its own "Exit code N" line, then the
+    command's output. Only that first line is read. The text itself is dropped here, because it
+    can hold whatever the command printed. A Bash timeout is not a failure here: Claude Code moves
+    the command to the background and returns through PostToolUse (seen live 2026-12-28)."""
+    first = error.lstrip().split("\n", 1)[0] if isinstance(error, str) else ""
+    m = re.match(r"Exit code (\d{1,3})\b", first)
+    code = int(m.group(1)) if m else None
+    if interrupted:
+        return "interrupted", code
+    return ("exit" if m else "tool_error"), code
 
 
 def log_tool_event(
@@ -588,6 +726,10 @@ def log_tool_event(
     state_sha256: str | None = None,
     result_sha256: str | None = None,
     call_id: str | None = None,
+    exit_code: int | None = None,
+    error_kind: str | None = None,
+    harness: str = "",
+    level: int | None = None,
 ):
     """Best-effort: one row per tool call (hook or MCP path).
 
@@ -602,20 +744,23 @@ def log_tool_event(
     """
     try:
         args_sha256 = hash_args(tool_input)
-        args_redacted = redact_args(tool_input)
+        args_redacted = redact_args(
+            tool_input, _REDACT_MAX if event == "pre" else _REDACT_MAX_RESULT)
         conn = _get_conn()
         if _BA1_COLS_OK:
             conn.execute(
                 """INSERT INTO tool_events
                    (ts, session_id, tool_name, args_sha256, args_redacted, source,
-                    event, project, state_sha256, result_sha256, call_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    event, project, state_sha256, result_sha256, call_id,
+                    exit_code, error_kind, harness, level)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (time.time(), session_id, tool_name, args_sha256, args_redacted,
-                 source, event, project, state_sha256, result_sha256, call_id),
+                 source, event, project, state_sha256, result_sha256, call_id,
+                 exit_code, error_kind, harness if harness in HARNESSES else None, level),
             )
         else:
-            # BA-1 migration didn't land (locked/readonly DB at init) — log the
-            # pre-BA1 row rather than silently dropping every event.
+            # The column migration didn't land (locked/readonly DB at init) — log the
+            # first-schema row rather than silently dropping every event.
             conn.execute(
                 """INSERT INTO tool_events
                    (ts, session_id, tool_name, args_sha256, args_redacted, source, event, project)
@@ -671,14 +816,15 @@ def _cli_tool_event(argv: list) -> int:
     stdin and logs one tool_events row. Always exits 0, prints nothing —
     called from gaius-observe, which must stay fail-open."""
     import sys
+    known = {}
     try:
         event = argv[0] if argv else "pre"
         project = argv[1] if len(argv) > 1 else ""
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             return 0
-        session_id = (payload.get("session_id") or payload.get("sessionId")
-                      or os.environ.get("CLAUDE_SESSION_ID")
+        own_id = payload.get("session_id") or payload.get("sessionId")
+        session_id = (own_id or os.environ.get("CLAUDE_SESSION_ID")
                       or os.environ.get("GROK_SESSION_ID") or "unknown")
         tool_name = payload.get("tool_name") or payload.get("toolName") or "unknown"
         tool_input = payload.get("tool_input") if "tool_input" in payload \
@@ -693,14 +839,21 @@ def _cli_tool_event(argv: list) -> int:
         result_sha256 = hash_args(tool_response) if tool_response is not None else None
         # Exact pre<->post pairing when the harness sends a per-call id
         call_id = payload.get("tool_use_id") or payload.get("toolUseId") or None
-        log_tool_event(session_id, tool_name, tool_input,
+        error_kind, exit_code = None, reported_exit_code(tool_response)
+        if event == "fail":
+            error_kind, exit_code = classify_failure(
+                payload.get("error"), payload.get("is_interrupt") is True)
+        harness = harness_of(payload)
+        if harness and own_id:      # not "unknown": that is every session without an id
+            known[own_id] = harness
+        log_tool_event(session_id, tool_name, tool_input, harness=harness,
                        source="hook", event=event, project=project,
                        state_sha256=state_sha256, result_sha256=result_sha256,
-                       call_id=call_id)
+                       call_id=call_id, exit_code=exit_code, error_kind=error_kind)
     except Exception:
         pass  # never fail the hook
     try:  # drain what the managed gates spooled; one stat when there is nothing
-        ingest_enforcement_spool()
+        ingest_enforcement_spool(known=known)
     except Exception:
         pass
     return 0
@@ -819,18 +972,6 @@ def get_violations(limit: int = 50) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _infer_harness(payload: dict) -> str:
-    if "sessionId" in payload or "toolName" in payload or "workspaceRoot" in payload:
-        return "grok"
-    if "session_id" in payload or "tool_name" in payload:
-        return "claude"
-    if os.environ.get("GROK_SESSION_ID"):
-        return "grok"
-    if os.environ.get("CLAUDE_SESSION_ID"):
-        return "claude"
-    return "unknown"
-
-
 def _cli_session_start(argv: list) -> int:
     """`python3 -m gaius.telemetry session-start` — SessionStart hook entry.
 
@@ -851,7 +992,7 @@ def _cli_session_start(argv: list) -> int:
         digest = profile_sha256(cwd=cwd, model=model)
         log_session_profile(
             session_id, digest, cwd=str(cwd),
-            harness=_infer_harness(payload),
+            harness=harness_of(payload) or "unknown",
             model=model or "",
             source="hook",
         )

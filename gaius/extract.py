@@ -11,6 +11,7 @@ gaius._core at the top; _core re-imports this module's public symbols in the
 Phase-A zone of the FACADE RE-EXPORTS block (which runs BEFORE parsers/kg/... so
 their own `from gaius._core import` lines keep resolving).
 """
+import base64
 import copy
 import hashlib
 import json
@@ -232,14 +233,53 @@ RE_AWS_SECRET_ACCESS_KEY = re.compile(
     r"(?!\[REDACTED\])[^\s'\",;&]{6,}(?<!\\)"
 )
 
+# A password, key or header WITH its value: `password: X`, `DB_PASSWORD=X`, `API_KEY=X`,
+# `--password X`, `Authorization: Bearer X`, `curl -u user:X`. Nothing marks the value itself, so it
+# must have a letter and a digit and must not start like a placeholder (`$VAR`, `<value>`,
+# `[REDACTED]`, `/path`). A password of letters only is missed: that is the price for keeping prose
+# such as "password: required".
+_VALUE_CHARS = r"[^\s'\"`,;<>{}()|\\]"
+_SECRET_VALUE = (rf"(?={_VALUE_CHARS}{{0,200}}\d)(?={_VALUE_CHARS}{{0,200}}[A-Za-z])"
+                 rf"[A-Za-z0-9!@#^&+_.~]{_VALUE_CHARS}{{5,}}")
+_OPEN_QUOTE = r"\\?['\"`*]{0,3}"
+_NAMED_SECRETS = tuple((word, re.compile("(?i)" + shape)) for word, shape in (
+    ("passw", rf"passw(?:or)?d{_OPEN_QUOTE}\s{{0,3}}[:=]\s{{0,3}}{_OPEN_QUOTE}{_SECRET_VALUE}"),
+    ("password", rf"--(?:[a-z]{{1,20}}-){{0,3}}password\s{{1,3}}{_OPEN_QUOTE}{_SECRET_VALUE}"),
+    ("api", rf"api[_-]?key{_OPEN_QUOTE}\s{{0,3}}[:=]\s{{0,3}}{_OPEN_QUOTE}{_SECRET_VALUE}"),
+    ("bearer", r"\bbearer\s{1,3}(?=[A-Za-z0-9._~+/-]{0,200}\d)[A-Za-z0-9._~+/-]{16,}"),
+    ("curl", rf"\bcurl\s[^\n]{{0,200}}?(?<=\s)(?:-u|--user)\s{{0,3}}{_OPEN_QUOTE}"
+             rf"[^\s:'\"$]{{1,60}}:{_SECRET_VALUE}"),
+))
+
+
+# Signed grant requests are base64 JSON, so the tunnel-token shape above would otherwise take them
+# for a token. They hold the scope of a grant and never the signature. The list is closed: with any
+# other key the text stays a credential, and so it does as a part of a dotted token. `renewals`
+# says how often the grant may be renewed, so it must be a whole number.
+_SIGN_REQUEST_KEYS = {"fence", "repo", "req", "rp_id", "ttl_hours", "units", "renewals"}
+_BASE64_RUN = re.compile(r"(?<![\w+/=-])eyJ[\w+/=-]{100,}(?![\w+/=-]|\.[\w-])", re.ASCII)
+
+
+def _is_sign_request(blob: str) -> bool:
+    try:
+        blob = blob.translate(str.maketrans("-_", "+/")).rstrip("=")
+        said = base64.b64decode(blob + "=" * (-len(blob) % 4), validate=True).decode()
+        request = json.loads(said)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(request, dict) and {"req", "rp_id"} <= request.keys() <= _SIGN_REQUEST_KEYS
+            and type(request.get("renewals", 0)) is int and not has_credential(said))
+
 
 def has_credential(text: str) -> bool:
     """True if text carries credential MATERIAL (not merely talk about one).
 
     Union of the vendor-shape regex, the AWS secret-access-key assignment that
-    telemetry redacts, and the legacy GEMINI_CREDENTIAL_PATTERNS `key=`
-    substrings, so existing callers keep their old coverage and gain the
-    vendor prefixes they never had.
+    telemetry redacts, a password, key or header named with its value, and the
+    legacy GEMINI_CREDENTIAL_PATTERNS `key=` substrings, so existing callers
+    keep their old coverage and gain the vendor prefixes they never had.
+
+    A signed grant request is not a credential either; see `_is_sign_request`.
 
     Prose describing a leak ("the token was visible in kubectl describe") is
     deliberately NOT a match — that text is the valuable finding and carries no
@@ -247,7 +287,10 @@ def has_credential(text: str) -> bool:
     """
     if not text:
         return False
-    if (_LITERAL_PREFIXES.search(text)
+    unsigned = text
+    if "eyJ" in text:       # the other rules below still see the whole text
+        unsigned = _BASE64_RUN.sub(lambda m: "a-signed-grant-request" if _is_sign_request(m.group()) else m.group(), text)
+    if (_LITERAL_PREFIXES.search(unsigned)
             or ("sk-" in text and _PREFIX_SK.search(text))
             or (".atlasv1." in text and _PREFIX_TERRAFORM.search(text))
             or ("@" in text and "://" in text and _PREFIX_URL.search(text))):
@@ -257,6 +300,8 @@ def has_credential(text: str) -> bool:
     folded = text.casefold()
     if (("secretaccess" in folded or "secret_access" in folded or "secret-access" in folded)
             and RE_AWS_SECRET_ACCESS_KEY.search(text)):
+        return True
+    if any(word in folded and shape.search(text) for word, shape in _NAMED_SECRETS):
         return True
     return any(pat in text for pat in GEMINI_CREDENTIAL_PATTERNS)
 

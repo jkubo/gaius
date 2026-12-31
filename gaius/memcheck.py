@@ -12,7 +12,7 @@ WHY THIS EXISTS (specs/memory-render-budget.md Phase 1, proposed mnemos #276, 20
   distinctive tokens and a stale contradiction is token-RICH (same subject, wrong value). Two
   live instances were found by hand on 2026-09-11:
 
-    - `project_artifact_api_authz_audit.md` listed a CLOSED finding under "Still OPEN" and
+    - `project_detonate_api_authz_audit.md` listed a CLOSED finding under "Still OPEN" and
       proposed the very fix the incident had refuted.
     - MEMORY.md asserted `skills/gyre.md` was "fixed 09-10". That file was last touched
       **2026-08-30**, tree clean, with both stale instructions still live. A ONE-LINE GREP

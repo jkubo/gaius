@@ -18,14 +18,15 @@ when extracting more.
 | `leitner.py` | Pure spaced-repetition scheduler: `qid`, `grade`, `draw`, `item_weight`. No I/O. | Shared by `gaius quiz` and any card deck. Box policy = shipped prep-console weights. |
 | `cards.py` | MCQ card schema + validator (`validate_cards`) + JS renderer. Content-agnostic. | Question text is caller-owned and does not ship. |
 | `decks.py` | `gaius deck`: study a caller-owned deck, flag cards whose quoted source moved, repair them through a caller-named model command. | Reads `facts.db` read-only. Progress in `~/.gaius/decks.sqlite3`. No model by default. |
-| `retire.py` | Session mining (`MINE_*`, `_mine_session`), `cmd_retire`/`cmd_s3_retire`, the index pipeline (`cmd_index`, `process_session`, `write_*_deltas`, `archive_session`), `cmd_harvest`, event-based peer retires (pentagi/ollama/grok/codex). | Every index write path still calls `_core._guard_write_path`. Phase-A split. |
+| `retire.py` | Session mining (`MINE_*`, `_mine_session`), `cmd_retire`/`cmd_s3_retire`, the index pipeline (`cmd_index`, `process_session`, `write_*_deltas`, `archive_session`), `cmd_harvest`, event-based peer retires (pentagi, ollama, grok, codex, opencode, agy). | Every index write path still calls `_core._guard_write_path`. Phase-A split. |
 | `skills.py` | Skill loading/scoring (`load_skills`, `compute_skill_score`), `cmd_skills`, Claude Code stub wiring (`cmd_commands`), `cmd_scaffold_skill`, suggest pipeline. | Phase-A split. |
 | `drift.py` | `cmd_drift` + `_drift_live` — registry drift, live-claims probes, council posting. | Phase-A split. |
 | `ingest.py` | Infrastructure source ingesters: `cmd_ansible`, `cmd_aliases`. | Phase-A split. |
-| `parsers.py` | Session-format adapters (claude / gemini / ollama / pentagi / grok / codex): `detect_format`, `parse_*_events`, session discovery. | |
+| `parsers.py` | Session-format adapters (claude, codex, grok, opencode, agy; legacy gemini, ollama, pentagi): `detect_format`, `parse_*_events`, session discovery. | |
 | `kg.py` | Knowledge graph: entity/relation patterns, `extract_entities`, triples, `kg_index_fact`, `cmd_kg`. | |
 | `record.py` | `gaius record` — capture AI chat sessions into gaius JSONL. | |
 | `telemetry.py` | Prompt/injection event logging (`log_prompt_event`, `log_injection_fact`). | Imported function-locally by hot paths to avoid import cost. |
+| `actions.py` | `gaius actions`: read-only search over `tool_events`, plus the failed and repeated step views. Owns the shell step parser. | `cmd_actions`. A call with no result row is `unknown`, never failed. |
 | `mcp_server.py` | MCP server exposing gaius over the Model Context Protocol. | Imports from `gaius._core`. |
 | `raft.py` | Blog-post → RAFT training-sidecar YAML. Owns `_parse_frontmatter` and the failure-class / domain keyword maps. | `cmd_raft`. |
 | `maturity.py` | Fact-maturity / training-readiness scoring + `maturity`/`readiness`/`snapshot`/`governor`/`route`. Owns the scoring weight tables (`PROVENANCE_WEIGHT`, `OUTCOME_MODIFIER`, …) **and, since the Phase-A split, `cmd_decay`/`cmd_rescore`/`volatility_recency`** — the commands moved home to the tables they consume. | |
@@ -33,7 +34,15 @@ when extracting more.
 | `corpus_audit.py` | Read-only corpus integrity (repetition/prune, self-poison audit) + `route_suggest`. | `cmd_corpus_audit`, `cmd_route_suggest`. |
 | `reconcile.py` | Source-of-truth reconciler: registry, dev↔mirror fingerprint divergence, remote HEAD divergence, curated-fact promotion. | `cmd_reconcile`. `_remote_head` lives here — monkeypatch `gaius.reconcile._remote_head`, not `_core`. |
 | `landscape.py` | The Landscape Protocol + context-injection engine: live-state probes with TTL cache (`_run_landscape`, `cmd_landscape`) and `cmd_inject` (BM25 + semantic + decay ranking within a token budget). | Reads no runtime globals; the retire/index family it sat next to stays in `_core`. |
-| `concord.py` | Local, offline-first cross-session coordination: advisory claims (TTL + holder-pid liveness), findings with an adversarial review loop (open → reviewing → confirmed/refuted), claimable task pool, live roster — sidecar SQLite at `~/.gaius/concord.db`. | `cmd_concord`. Advisory by design: surfaced by hooks, never auto-enforced. |
+| `concord.py` | Local, offline-first cross-session coordination: advisory claims (TTL + holder-pid liveness), findings with an adversarial review loop (open → reviewing → confirmed/refuted), claimable task pool, live roster, messaging — sidecar SQLite at `~/.gaius/concord.db`. | `cmd_concord`, `cmd_messages`. Advisory by design: surfaced by hooks, never auto-enforced. |
+| `concord_agy.py` / `concord_opencode.py` | Built-in Concord roster and mail-eligibility adapters for agy (presence locks + `conversation_summaries.db`) and OpenCode (SQLite v2 + mail servers). | |
+| `concord_lead.py` / `concord_lead_msg.py` / `concord_tree.py` | Append-only hash-chained operator leases for session graphs, lead-to-lead messaging, and `gaius concord tree` hierarchy view. | |
+| `message_threads.py` | Read-only direct-message threading, prefix resolution, and unread-reply queries for `gaius messages`. | |
+| `harness_names.py` | Canonical five-harness list (`claude`, `codex`, `grok`, `opencode`, `agy`), agent env markers, and session-ID attribution. | |
+| `hook_context.py` / `hook_observer.py` | Stdlib-only `gaius-hook` adapter (all five harnesses) and delivery metrics observer (`hook_deliveries`). | |
+| `context_policy.py` / `prompt_scope.py` | Opt-in adaptive prompt selection (`GAIUS_CONTEXT_POLICY=adaptive`): scope extraction, control slots, and abstention. | |
+| `trust_gate.py` | Authority-claim filter blocking unconfirmed approval/allowlist/exemption claims from `search`, `inject`, and training until human-confirmed. | |
+| `change_review/` | `gaius changes` and `gaius practice`: optional Git configuration-change review and blind recall checks. | |
 | `degradation.py` | Intra-session degradation detection over Claude Code transcripts: raw `turn_fuel` + `degradation_events` tables in `~/.gaius/telemetry.db`; the report joins them into an event rate per fuel band. Also carries **prompt-cache health** (`turn_fuel.cache_read`/`cache_creation`, added 2026-08-13) — `_fill` always parsed both and discarded the split, so cache invalidation was invisible at an identical `total`. | `cmd_degradation`. Bands are derived at read, never stored. ⚠️ A low aggregate hit rate is usually COMPACTION, not a bug — read it against `comp_trig`. |
 | `recentstate.py` | `gaius recent-roll` — evicts pointered, signature-homed, INDEX-reachable `## Recent State` bullets from the always-injected MEMORY.md into a non-injected archive changelog. | `cmd_recent_roll`. Fail-closed: pin (unless `--ignore-pins`), no pointer, unhomed, or an INDEX_TREE target unlisted in its `INDEX.md` (Gap 60) → KEEP. ⚠️ is not a veto. |
 

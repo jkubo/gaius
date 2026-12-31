@@ -34,7 +34,7 @@ class FakeBus:
         self.sessions = [
             {"id": A, "host": "omarchy", "task": "ansible-02", "status": "active"},
             {"id": R, "host": "hnd-fwd-gpu-01", "task": "remote-worker", "status": "active",
-             "repo": "artifact-api", "branch": "main"},
+             "repo": "detonate-api", "branch": "main"},
             {"id": "dddd4444-0000-4000-8000-000000000004", "host": "x", "task": "old",
              "status": "stale"},
         ]
@@ -97,7 +97,7 @@ def bus(tmp_path, monkeypatch):
 
 def _send(db, to, body, reply_to=""):
     return cc._concord_msg_send(argparse.Namespace(
-        db=db, to=to, body=body, urgent=False, reply_to=reply_to, json=False))
+        db=db, to=to, body=body, urgent=False, reply_to=reply_to, json=False, wake=False))
 
 
 def _rows(db, where="1=1", args=()):
@@ -537,9 +537,9 @@ def _seed_dups(db):
     _finding(db, "copy-a1", "dup A", age_sec=400)
     _finding(db, "copy-a2", "dup A", age_sec=300)
     _finding(db, "keep-b", "dup B", age_sec=500)
-    _set(db, "keep-b", status="confirmed", reviewer="helper")
+    _set(db, "keep-b", status="confirmed", reviewer="grokus")
     _finding(db, "copy-b1", "dup B", age_sec=100)
-    _set(db, "copy-b1", status="stale", reviewer="operator")  # the 09-04 bulk sweep
+    _set(db, "copy-b1", status="stale", reviewer="claudeus")  # the 09-04 bulk sweep
     _finding(db, "keep-c", "dup C", age_sec=500)
     _finding(db, "copy-c1", "dup C", age_sec=200)
     _set(db, "copy-c1", status="refuted", reviewer="codexus")
@@ -566,7 +566,7 @@ def test_dedup_apply_keeps_oldest_cited_and_best_review(concord, tmp_path):
     assert _dedup(concord.db, apply=True) == 0
     got = _ids(concord.db)
     assert set(got) == {"keep-a", "keep-b", "keep-c", "keep-d", "cited-d", "cites", "solo", "other-sess"}
-    assert got["keep-b"] == ("confirmed", "helper")  # a bulk 'stale' never displaces a review
+    assert got["keep-b"] == ("confirmed", "grokus")  # a bulk 'stale' never displaces a review
     assert got["keep-c"] == ("refuted", "codexus")   # a real review on a copy carries over
     backups = list(tmp_path.glob("c.db.bak-*"))
     assert len(backups) == 1

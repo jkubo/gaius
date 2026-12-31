@@ -31,6 +31,7 @@ import gaius._core as _core
 from gaius._core import HAS_SQLITE_VEC, agent_to_principal
 from gaius.embed import _embed_text, _chunk_text, _EMBED_DIM
 from gaius.evidence import session_identity, verification_status
+from gaius.trust_gate import is_authority_claim
 
 # ── v2: SQLite facts index ────────────────────────────────────────────────────
 
@@ -139,6 +140,7 @@ def init_db(db_path: Path = None, *, retrieval: bool = False) -> sqlite3.Connect
         columns = {r[1] for r in conn.execute("PRAGMA table_info(facts)")}
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if (columns.issuperset(RETRIEVAL_COLUMNS) and "reopen_at" in columns
+                and "authority_claim" in columns
                 and "memory_file_embeddings" in tables
                 and (not HAS_SQLITE_VEC or "fact_embeddings" in tables)):
             return conn
@@ -173,6 +175,12 @@ def init_db(db_path: Path = None, *, retrieval: bool = False) -> sqlite3.Connect
             processed_at        TEXT,
             compaction_present  INTEGER DEFAULT 0,
             fact_count          INTEGER DEFAULT 0
+        );
+        -- Sessions of an excluded folder or marked blind. They give no facts, also after a move.
+        CREATE TABLE IF NOT EXISTS left_out_sessions (
+            uuid                TEXT PRIMARY KEY,
+            agent               TEXT,
+            left_out_at         TEXT
         );
         CREATE TABLE IF NOT EXISTS domains (
             name                TEXT PRIMARY KEY,
@@ -291,6 +299,15 @@ def init_db(db_path: Path = None, *, retrieval: bool = False) -> sqlite3.Connect
         # Defer reopen date (2026-08-26). conflict_with is a fact-ID FK;
         # stuffing an ISO date into it destroyed contradiction links.
         "ALTER TABLE facts ADD COLUMN reopen_at TEXT",
+
+        # When the prompt behind a fact was sent (2026-12-29). NULL = not known, which is also
+        # every row from before. first_seen stays the time this store first saw the fact.
+        "ALTER TABLE facts ADD COLUMN said_at TEXT",
+
+        # A Codex or Grok session that grows (2026-12-29): size and time of its file when it was
+        # last read, and a hash of every answer in it by then. NULL = read before this existed.
+        "ALTER TABLE sessions ADD COLUMN read_stamp TEXT",
+        "ALTER TABLE sessions ADD COLUMN read_answers TEXT",
     ]:
         try:
             conn.execute(_migration)
@@ -307,6 +324,13 @@ def init_db(db_path: Path = None, *, retrieval: bool = False) -> sqlite3.Connect
         "WHERE review_state = 'deferred' AND conflict_with IS NOT NULL "
         "AND conflict_with GLOB '????-??-??*'"
     )
+
+    # Trust gate (2026-12-25): authority claims ("approved", "allowlisted", "J said go") are
+    # eligible for injection, search and training only once a human confirms them. The column
+    # and the backfill of existing rows land in one transaction. See gaius/trust_gate.py.
+    if "authority_claim" not in {r[1] for r in conn.execute("PRAGMA table_info(facts)")}:
+        from gaius.trust_gate import migrate as _trust_gate_migrate
+        _trust_gate_migrate(conn)
 
     # Index for fast review queue queries
     try:
@@ -364,21 +388,37 @@ def init_db(db_path: Path = None, *, retrieval: bool = False) -> sqlite3.Connect
 
 
 def register_session(conn: sqlite3.Connection, uuid: str, origin: str, agent: str,
-                     project: str, size_bytes: int, compaction_present: bool = False):
-    """Insert session into dedup table. INSERT OR IGNORE — one row per UUID."""
+                     project: str, size_bytes: int, compaction_present: bool = False, commit: bool = True):
+    """Insert session into dedup table. INSERT OR IGNORE — one row per UUID.
+    With commit=False the caller writes more in the same transaction and commits."""
     conn.execute("""
         INSERT OR IGNORE INTO sessions (uuid, origin, agent, project, size_bytes, processed_at, compaction_present)
         VALUES (?, ?, ?, ?, ?, ?, ?)
     """, (uuid, origin, agent, project, size_bytes,
           datetime.now(timezone.utc).isoformat(), 1 if compaction_present else 0))
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 _SEM_DEDUP_WARNED = False
 
-def _find_semantic_duplicate(conn: sqlite3.Connection, domain: str, fact_text: str, threshold: float = 0.92) -> dict | None:
+# Harnesses whose facts never write into a fact of another harness: no confirmation, no link, no
+# status. Such a fact can be taken out again and nothing else has changed.
+_OWN_FACTS_ONLY = ("opencode", "agy")
+
+
+def _belongs_to(agent: str, agents: str | None) -> bool:
+    """Was a fact, given its `agents` column, first stored by this agent?"""
+    try:
+        return json.loads(agents or "[]")[:1] == [agent]
+    except (ValueError, TypeError):
+        return False
+
+
+def _find_semantic_duplicate(conn: sqlite3.Connection, domain: str, fact_text: str, threshold: float = 0.92,
+                             only_agent: str | None = None) -> dict | None:
     """Find an existing fact that is semantically similar (cosine sim > threshold).
-    Returns the matching fact row as a dict, or None.
+    Returns the matching fact row as a dict, or None. With `only_agent`, only among its own facts.
     Uses sqlite-vec for efficient vector search."""
     if not HAS_SQLITE_VEC:
         return None
@@ -410,6 +450,8 @@ def _find_semantic_duplicate(conn: sqlite3.Connection, domain: str, fact_text: s
               AND COALESCE(f.review_state, '') != 'rejected'
         """, (vec_blob,)).fetchall()
         for row in rows:
+            if only_agent and not _belongs_to(only_agent, row["agents"]):
+                continue
             # sqlite-vec returns L2 distance; convert to cosine similarity
             # For normalized vectors: cosine_sim = 1 - (L2_dist^2 / 2)
             l2_dist = row["distance"]
@@ -497,7 +539,7 @@ def _score_confidence(text: str, domain: str) -> tuple:
 
 
 # The audit-uncertainty protocol already asks agents to stamp an inferred
-# conclusion "[UNVERIFIED: inferred from X — reviewer to validate]". That was
+# conclusion "[UNVERIFIED: inferred from X — Princeps J to validate]". That was
 # a PROSE convention: it only held when the agent remembered to type it, and
 # nothing downstream could act on it. Detecting it here promotes the convention
 # to a column the ranker and the quiz scheduler can actually read.
@@ -601,7 +643,8 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
                 agent: str, session_uuid: str, provenance: str, score: float = 0.5,
                 outcome: str = None, model_family: str = 'claude',
                 model_version: str = '', source: str = 'human', verification_cmd: str = '', fact_type: str = 'operational', injection_weight: float = 1.0,
-                is_inference: int | None = None, parent_count: int = 0):
+                is_inference: int | None = None, parent_count: int = 0,
+                said_at: str | None = None):
     """Insert a new fact or record one sighting per distinct session.
 
     Dedup is GLOBAL on fact_key (fact_key ↔ fact_text is 1:1): a re-extraction
@@ -674,7 +717,8 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
 
     # Semantic dedup: if no exact key match, check for semantically similar facts
     if not existing and HAS_SQLITE_VEC:
-        sem_match = _find_semantic_duplicate(conn, domain, fact_text)
+        sem_match = _find_semantic_duplicate(conn, domain, fact_text,
+                                             only_agent=agent if agent in _OWN_FACTS_ONLY else None)
         if sem_match:
             # Corroboration merge: don't delete old fact, just bump its confirmation
             existing = conn.execute(
@@ -700,6 +744,9 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
         # review_state — an inferred fact is not parked for approval, it just runs
         # a faster decay clock and a hotter quiz draw. See the migration comment.
         _inf = _score_inference(fact_text) if is_inference is None else int(bool(is_inference))
+        # Trust gate: a new row is never human-confirmed, so an authority claim starts ineligible
+        # for injection/search (trust_filter) and excluded from training.
+        _auth = int(is_authority_claim(fact_text))
 
         cur = conn.execute("""
             INSERT INTO facts (domain, fact_key, fact_text, first_seen, last_seen,
@@ -708,8 +755,8 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
                                source_agent, principals,
                                model_version, model_versions, source, verification_cmd, fact_type, injection_weight,
                                confidence, confidence_source, review_state, conflict_with,
-                               is_inference, parent_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               is_inference, parent_count, authority_claim, training_excluded, said_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(fact_key) WHERE tombstoned_at IS NULL DO NOTHING
         """, (domain, fact_key, fact_text, now, now,
               json.dumps([agent]), json.dumps([session_uuid]),
@@ -718,7 +765,7 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
               principal, json.dumps([principal]),
               model_version, json.dumps([mv_tag]), source, verification_cmd, fact_type, injection_weight,
               confidence, conf_source, review_state, str(conflict_id) if conflict_id else None,
-              _inf, max(0, int(parent_count or 0))))
+              _inf, max(0, int(parent_count or 0)), _auth, _auth, said_at))
         if cur.rowcount == 0:
             # Lost the check-then-insert race — a concurrent writer inserted
             # this fact_key between our SELECT and INSERT. Corroborate theirs.
@@ -751,7 +798,8 @@ def upsert_fact(conn: sqlite3.Connection, domain: str, fact_key: str, fact_text:
                 except Exception:
                     pass
             # Flag the conflicting existing fact now that we have our new_id
-            if conflict_id is not None:
+            if conflict_id is not None and (agent not in _OWN_FACTS_ONLY or _belongs_to(
+                    agent, conn.execute("SELECT agents FROM facts WHERE id = ?", (conflict_id,)).fetchone()[0])):
                 conn.execute(
                     # A heuristic conflict may flag a human endorsement for
                     # review. It cannot erase who made it.

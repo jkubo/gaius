@@ -27,7 +27,7 @@ session JSONLs ──retire──▶ staged summaries (~/.gaius/staged/)
 ```bash
 gaius retire                     # scan local sessions (default: ~/.claude/projects)
 gaius retire --format gemini     # format-specific parsers: gemini, ollama,
-                                 #   pentagi, grok, codex
+                                 #   pentagi, grok, codex, opencode
 gaius retire --all               # run every retire path in sequence
 ```
 
@@ -50,8 +50,11 @@ What a plain `retire` does:
   *older* fact back to pending, so both sides surface for review).
 - Re-runs are cheap: unchanged summaries are skipped by content hash; a summary
   whose content changed is updated and **re-queued for review**.
-- Peer coding-agent sessions (Grok, Codex) are swept automatically on every
-  plain `retire` when those CLIs are installed.
+- Peer coding-agent sessions (Grok, Codex, OpenCode) are swept automatically on every
+  plain `retire` when those CLIs are installed. A Codex or Grok session whose file changed is
+  read again, and only the answers that came since are added. Of Codex, only final answers become
+  facts, not its commentary. After an upgrade, sessions already read are followed from the next
+  run on; what they gained before is passed over.
 - A TF-IDF pass scores all staged entries so the highest-signal summaries sort
   first.
 
@@ -245,3 +248,4 @@ $ gaius reject 187
 
 From here, `gaius inject --task "debug the orders webhook"` can pull the
 confirmed fact at full weight; the rejected one is gone from the pool.
+

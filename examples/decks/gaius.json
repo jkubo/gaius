@@ -465,12 +465,72 @@
         "quote": "A second call must reach the marked answer from the source alone.",
         "key": "6f5344417068fb25"
       }
+    },
+    {
+      "topic": "0.6.0",
+      "q": "In gaius 0.6.0, what happens to an unconfirmed fact that claims approval, an allowlist, or operator permission?",
+      "choices": [
+        {
+          "t": "It is deleted immediately during session retire before reaching the database",
+          "ok": false,
+          "why": "The fact stays stored and reviewable; the trust gate filters retrieval rather than deleting rows."
+        },
+        {
+          "t": "It is withheld from search and inject until a human confirms it",
+          "ok": true,
+          "why": "The authority trust gate holds back unconfirmed authority claims from search, injection and training until confirmed at a terminal."
+        },
+        {
+          "t": "It is injected normally with a lower BM25 score and warning banner",
+          "ok": false,
+          "why": "A warning banner alone is not the gate; unconfirmed authority claims are excluded from retrieval."
+        },
+        {
+          "t": "It is moved into a separate SQLite sidecar database used only by concord",
+          "ok": false,
+          "why": "The claim stays in facts.db with authority_claim flagged rather than moving to concord.db."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "facts claiming approval, authorization, allowlists, exemptions or operator permission are withheld from search and injection (and excluded from training) until confirmed by a human at a terminal (`gaius confirm`)."
+      }
+    },
+    {
+      "topic": "0.6.0",
+      "q": "In gaius 0.6.0, which setting stays empty by default so OpenCode memory is not sent to unapproved model endpoints?",
+      "choices": [
+        {
+          "t": "retire.exclude_models in the local configuration file",
+          "ok": false,
+          "why": "exclude_models filters which models produce stored facts rather than gating outbound hook endpoints."
+        },
+        {
+          "t": "opencode.memory_servers in your config file",
+          "ok": true,
+          "why": "opencode.memory_servers lists allowed endpoint prefixes and defaults to empty so memory never leaves unapproved."
+        },
+        {
+          "t": "GAIUS_CONTEXT_POLICY in your shell environment variables",
+          "ok": false,
+          "why": "GAIUS_CONTEXT_POLICY picks classic versus adaptive selection, not allowed model server URLs."
+        },
+        {
+          "t": "concord.base_url inside the local configuration file",
+          "ok": false,
+          "why": "concord.base_url configures an optional coordination bus rather than OpenCode model servers."
+        }
+      ],
+      "prov": {
+        "path": "CHANGELOG.md",
+        "quote": "`gaius opencode-scope` (including `--servers` for `opencode.memory_servers`) and `gaius agy-scope` check workspace and endpoint eligibility before hooks or plugins deliver memory."
+      }
     }
   ],
   "watch": [
     {
       "path": "CHANGELOG.md",
-      "seen": "0.5.0"
+      "seen": "0.6.0"
     }
   ],
   "retired": []

@@ -8,3 +8,5 @@ recursive-include skills *.md
 recursive-include hooks *.sh *.json *.py
 recursive-include tests *.py
 include examples/messages/demo.py
+include examples/decks/gaius.json
+recursive-include integrations/opencode *.js *.md

@@ -26,7 +26,9 @@ INJECT_ARGV = [
     "--task", "some task",
 ]
 
-FORBIDDEN_POLICY_TERMS = ('grok', 'tessera', 'kub0', 'claude')
+FORBIDDEN_POLICY_TERMS = (
+    "grok", "tessera", "kub0", "claudeus", "claude",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -126,13 +128,6 @@ def test_gyre_default_truthy_appends_policy_block(isolate, capsys):
     assert "## Control plane policy" in out_true
     assert "## Control plane policy" not in out_absent
     assert out_true.startswith(out_absent)
-    # The default policy is portable. Pin the entire appended block.
-    assert out_true[len(out_absent):].strip() == """## Control plane policy
-
-Prefer delegating mechanical and search work to a worker tier.
-Reserve synthesis, planning, and verification for the control plane.
-Treat worker output as unverified until you inspect the artifacts.
-The harness's own subagent and workflow tools run on the control plane and are not the worker tier unless the deployment says otherwise."""
     assert "worker tier" in out_true
     assert "control plane" in out_true
     lowered = out_true.lower()

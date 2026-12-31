@@ -69,9 +69,9 @@ def _get_db():
 
 mcp = _Server("gaius", instructions="""
 gaius is an ops memory lifecycle manager for AI coding agents.
-It stores facts extracted from past coding-agent sessions — Claude Code and
-Grok are the primary harnesses; Codex, Gemini CLI, Ollama and PentAGI sessions
-are also parsed.
+It stores facts extracted from past coding-agent sessions across Claude Code,
+Codex, Grok, OpenCode and agy; legacy Gemini CLI, Ollama, vLLM and PentAGI
+formats are also parsed.
 Use gaius_search to find relevant facts by meaning (semantic) or keywords.
 Use gaius_kg_query to explore entity relationships (nodes, services, incidents).
 Use gaius_fact_add to record new facts discovered during this session.
@@ -89,6 +89,16 @@ Use gaius_fact_add to record new facts discovered during this session.
 import functools  # noqa: E402
 
 _plain_tool = mcp.tool
+
+
+@functools.lru_cache(maxsize=1)
+def _client():
+    """The harness that started this server, once per server. "" for one nobody started locally."""
+    try:
+        from gaius.concord import _nearest_harness
+        return _nearest_harness()[0]
+    except Exception:
+        return ""
 
 
 def _observed_tool(*t_args, private_input=False, **t_kwargs):
@@ -124,6 +134,7 @@ def _observed_tool(*t_args, private_input=False, **t_kwargs):
                     tool_input=tool_input,
                     source="mcp",
                     event="pre",
+                    harness=_client(),
                 )
             except Exception:
                 pass  # telemetry must never break an MCP tool call
@@ -331,7 +342,9 @@ def gaius_fact_add(fact_text: str, domain: str, source: str = "session",
     # available and never synthesize a different writer for every tool call.
     session = (os.getenv("GAIUS_SESSION_UUID") or os.getenv("CLAUDE_SESSION_ID")
                or os.getenv("GROK_SESSION_ID") or os.getenv("CODEX_SESSION_ID")
-               or os.getenv("CODEX_THREAD_ID") or "mcp")
+               or os.getenv("CODEX_THREAD_ID") or os.getenv("OPENCODE_SESSION_ID")
+               or os.getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")
+               or os.getenv("ANTIGRAVITY_CONVERSATION_ID") or "mcp")
     with closing(init_db()) as conn:
         lookup = ("SELECT id, confirmation_count FROM facts "
                   "WHERE fact_key = ? AND tombstoned_at IS NULL")

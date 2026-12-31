@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -71,6 +72,64 @@ def worker(corpus, monkeypatch):
             p.communicate(timeout=5)
 
 
+@pytest.mark.parametrize("name,expected", [("codex", []), ("claude", [])])
+def test_client_policy_round_trip(corpus, worker, opts, name, expected):
+    opts.update(context_policy=name, task="widget widget widget failure", limit=2, policy="uncontested")
+    direct, counts = landscape._rank_facts(landscape._corpus_entries(corpus, None, None), {}, **opts)
+    audit = {}
+    warm = rankd.cached_rank(corpus, None, opts, audit)
+    assert audit["path"] == "warm" and audit["counts"] == counts
+    assert [r["strength"] for r in warm] == [r["strength"] for r in direct] == expected
+    assert [r["entry"]["fact_id"] for r in warm] == [r["entry"]["fact_id"] for r in direct]
+
+
+@pytest.mark.parametrize("name", ["codex", "claude"])
+def test_scoped_controls_through_live_worker(corpus, request, opts, name):
+    def insert(i, scope, control, version):
+        text = f"queue limit site={scope} env=prod service=images control={control} revision={version}"
+        corpus.execute("""INSERT INTO facts
+            (id,domain,fact_key,fact_text,fact_type,first_seen,review_state)
+            VALUES (?,'ops',?,?,'incident',datetime('now'),'confirmed')""", (i, str(i), text))
+    insert(2, "north", "cpu", 1)
+    insert(3, "north", "cpu", 4)
+    insert(4, "north", "io", 2)
+    insert(5, "south", "network", 1)
+    insert(6, "north", "network", 1)
+    corpus.commit()
+    request.getfixturevalue("worker")  # Load after the corpus, not a stale snapshot.
+    opts.update(context_policy=name, task="queue limit site=north env=prod service=images controls=cpu,io,network",
+                limit=3, policy="uncontested", budget=1200)
+    for limit, expected in [(3, {3, 4, 6}), (2, set())]:
+        opts["limit"] = limit
+        direct, counts = landscape._rank_facts(landscape._corpus_entries(corpus, None, None), {}, **opts)
+        audit = {}
+        warm = rankd.cached_rank(corpus, None, opts, audit)
+        assert audit["path"] == "warm" and counts == audit["counts"]
+        assert counts.get("older_revision") == 1, list(counts.items())
+        assert [r["text"] for r in warm] == [r["text"] for r in direct]
+        assert {r["entry"]["fact_id"] for r in direct} == expected
+
+
+def test_increasing_priority_in_client_reply_falls_back(corpus, opts, monkeypatch):
+    corpus.execute("""INSERT INTO facts
+        (id,domain,fact_key,fact_text,fact_type,first_seen,review_state)
+        VALUES (2,'ops','example','widget longer observation','incident',datetime('now'),'confirmed')""")
+    corpus.commit()
+    opts.update(task="widget " * 8, context_policy="codex", limit=2, policy="uncontested")
+    ranked, counts = landscape._rank_facts(landscape._corpus_entries(corpus, None, None), {}, **opts)
+    assert len(ranked) == 2 and ranked[0]["priority"] > ranked[1]["priority"]
+    rows = [dict(id=r["entry"]["fact_id"], signals=r["signals"], tokens=r["tokens"],
+                 score=r["score"], priority=r["priority"]) for r in ranked]
+    reply = dict(state="warm", rows=rows, counts=counts, screened=0)
+    monkeypatch.setattr(rankd, "_path", lambda: _core.DB_PATH)
+    monkeypatch.setattr(rankd, "_request", lambda request: reply)
+    assert len(rankd.cached_rank(corpus, None, opts, {})) == 2
+    rows.reverse()
+    audit = {}
+    assert rankd.cached_rank(corpus, None, opts, audit) is None
+    assert audit["fallback"] == "worker_error"
+
+
 def test_round_trip_private_socket_alias_recheck_and_stale_row(corpus, worker, opts, monkeypatch):
     assert rankd._path().stat().st_mode & 0o777 == 0o600
     assert rankd._path().parent.stat().st_mode & 0o777 == 0o700
@@ -123,6 +182,36 @@ def test_round_trip_private_socket_alias_recheck_and_stale_row(corpus, worker, o
     # Even an old valid-looking reply cannot reintroduce a rejected fact.
     monkeypatch.setattr(rankd, "_request", lambda data: replies[0])
     assert rankd.cached_rank(corpus, None, opts, {}) is None
+
+
+def test_worker_leaves_when_its_own_source_changes(corpus, monkeypatch):
+    """Without this, one merge to an editable install puts every prompt on the slow path."""
+    with tempfile.TemporaryDirectory(prefix="rank-", dir="/tmp") as home:
+        monkeypatch.setenv("HOME", home)
+        monkeypatch.setenv("PYTHONPATH", home)
+        source = Path(home) / "gaius"
+        shutil.copytree(Path(rankd.__file__).parent, source, ignore=shutil.ignore_patterns("__pycache__"))
+        p = subprocess.Popen([sys.executable, "-B", "-m", "gaius", "rankd", "serve", "--idle-seconds", "30"],
+                             cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def ask():
+            for _ in range(150):
+                try:
+                    return rankd._request({"status": True})["state"]
+                except OSError:
+                    time.sleep(.03)
+            pytest.fail("worker did not answer")
+
+        try:
+            assert ask() == ask() == "warm" and p.poll() is None
+            with (source / "scoring.py").open("a") as f:
+                f.write("# merged while the worker was running\n")
+            assert ask() == "warm"
+            assert p.wait(timeout=5) == 0
+            assert not rankd._path().exists()
+        finally:
+            p.kill()
+            p.communicate(timeout=5)
 
 
 def test_change_since_the_last_reload_falls_back(corpus, opts, tmp_path, monkeypatch):

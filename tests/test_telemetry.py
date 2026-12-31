@@ -14,6 +14,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from gaius import extract
 from gaius import telemetry as t
 
@@ -301,8 +303,20 @@ def test_redaction_quoted_assignment_stays_linear():
 
 def test_redacted_summary_truncated():
     out = t.redact_args({"content": "x" * 10_000})
-    assert len(out) < 700
+    assert t._REDACT_MAX < len(out) < t._REDACT_MAX + 100
     assert "chars]" in out
+
+
+def test_call_row_keeps_the_long_command_and_result_row_does_not(tmp_path, monkeypatch):
+    """At 600 characters 46% of a month's calls were cut, mid-script. The result row repeats the
+    call's own arguments, so only the call row pays for the length."""
+    _fresh(tmp_path, monkeypatch)
+    for event in ("pre", "post", "fail"):
+        t.log_tool_event("s", "Bash", {"command": "y" * 3000}, event=event, call_id="c")
+    pre, post, fail = _rows(tmp_path)
+    assert "chars]" not in pre["args_redacted"] and len(pre["args_redacted"]) > 3000
+    assert len(post["args_redacted"]) < 700 and len(fail["args_redacted"]) < 700
+    assert pre["args_sha256"] == post["args_sha256"] == fail["args_sha256"]
 
 
 # ── fail-open contract ───────────────────────────────────────────────────────
@@ -462,6 +476,39 @@ def test_cli_response_hashed_never_stored(tmp_path):
     assert len(r["result_sha256"]) == 64
     dump = json.dumps(r)
     assert marker not in dump
+
+
+@pytest.mark.parametrize("error, interrupted, want", [
+    ("Exit code 2\nls: cannot access 'x'", False, ("exit", 2)),
+    ("Exit code 137", True, ("interrupted", 137)),
+    ("File does not exist.", False, ("tool_error", None)),
+    ("make: *** boom\nExit code 3", False, ("tool_error", None)),   # printed by the program
+    (None, False, ("tool_error", None)),
+])
+def test_classify_failure(error, interrupted, want):
+    assert t.classify_failure(error, interrupted) == want
+
+
+def test_cli_failure_keeps_the_code_and_never_the_text(tmp_path):
+    """Claude Code sends a failed call to PostToolUseFailure only. Over 30 days, 631 failed
+    commands left no result row at all while 37,240 of 37,241 good ones did."""
+    marker = "UNIQUE-ERROR-CONTENT-xyzzy"
+    proc = _run_cli(tmp_path, {
+        "hook_event_name": "PostToolUseFailure", "session_id": "s", "tool_name": "Bash",
+        "tool_input": {"command": "ls /nope"}, "tool_use_id": "toolu_f",
+        "error": f"Exit code 2\n{marker}", "is_interrupt": False, "duration_ms": 5,
+    }, args=("fail", "p"))
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"", b"")
+    r = _rows(tmp_path)[0]
+    assert (r["event"], r["call_id"], r["exit_code"], r["error_kind"]) == ("fail", "toolu_f", 2, "exit")
+    assert marker not in json.dumps(r)
+
+
+def test_cli_exit_code_comes_from_a_field_never_from_output(tmp_path):
+    for i, response in enumerate(({"exitCode": 3}, {"stdout": "Exit code 9"}, {"exit_code": True})):
+        _run_cli(tmp_path, {"session_id": "s", "tool_name": "x", "tool_input": {},
+                            "tool_response": response}, args=("post", "p"))
+    assert [r["exit_code"] for r in _rows(tmp_path)] == [3, None, None]
 
 
 def test_cli_grok_camelcase_response(tmp_path):

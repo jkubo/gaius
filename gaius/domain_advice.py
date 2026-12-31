@@ -193,7 +193,7 @@ def _exposure(db, hours, sizes, records):
     now = time.time()
     window = min(hours, 168)
     cutoff = now - 3600 * window
-    complete = """d.event='UserPromptSubmit' AND d.status='ok' AND d.finished_at BETWEEN ? AND ?
+    complete = """d.event='UserPromptSubmit' AND d.status IN ('ok', 'delivered') AND d.finished_at BETWEEN ? AND ?
                   AND d.clipped=0 AND d.selected_units>0 AND d.inline_units=d.selected_units"""
     total = db.execute("SELECT COUNT(*) FROM hook_deliveries d WHERE " + complete,
                        (cutoff, now)).fetchone()[0]

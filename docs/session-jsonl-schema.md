@@ -1,6 +1,6 @@
 # gaius Session JSONL Schema
 
-gaius consumes session transcripts from several AI coding agents — **Claude Code**, **Gemini CLI**, **Grok CLI**, **Codex CLI**, and **vLLM/local models** (plus Ollama and PentAGI). The primary JSONL schemas are documented below; Grok and Codex use directory / date-nested layouts (sections 4–5).
+gaius consumes session transcripts from the five supported harnesses (**Claude Code**, **Codex**, **Grok**, **OpenCode**, **agy**) as well as legacy **Gemini CLI** (a different program from agy; its format is still read and it gets nothing new), **vLLM/local models**, **Ollama** and **PentAGI**. The primary JSONL schemas are documented below; Grok and Codex use directory and date-nested layouts (sections 4 and 5), OpenCode uses SQLite, and agy stores sessions under `~/.gemini/antigravity-cli`.
 
 ## 1. Simple Turn Format (recommended for vLLM/open models)
 
@@ -62,6 +62,7 @@ Sessions with `{"isCompactSummary": true, ...}` entries are pre-summarized by Cl
 ## 3. Gemini CLI Format (auto-detected by .json extension)
 
 Single JSON file (not JSONL) containing the session. Auto-detected when file extension is `.json` in the sessions directory.
+This is the old Gemini CLI, a different program from agy: its format is still read, and it gets nothing new.
 
 See `parse_gemini_events()` in `gaius/_core.py` for the full parser.
 
@@ -88,6 +89,7 @@ Grok CLI stores each session as a **directory**, not a single file:
 - `type: "assistant"` — entries **with** `tool_calls` are mid-turn narration (skipped); entries **without** are terminal answers (extracted as decision facts).
 - `content` — a string, or a list of `{type, text}` blocks.
 - Agent/principal: events are tagged `agent: "grok"` and map to principal `grok` (built-in default + `principals.mapping`).
+- `summary.json` may name a `parent_session_id`: a resumed sub-agent starts with its parent's lines. Nothing says how many, so answers the parent is known to have given are not stored again.
 
 Parser: `parse_grok_events()`; discovery: `_discover_grok_sessions()` (both in `gaius/parsers.py`).
 Ingest with `gaius grok-retire [--sessions-dir ...] [--dry-run]`, or let plain `gaius retire` auto-sweep it.
@@ -110,6 +112,7 @@ Codex CLI stores rollouts as date-nested JSONL files:
 
 - Line 0 is `session_meta`.
 - `response_item` with `payload.type: "message"` carries the turn; `payload.role` is `user`, `assistant`, or `developer`; `payload.content` is a list of `{type: "input_text" | "output_text", text}` blocks.
+- A forked sub-agent (`forked_from_id`) starts with a copy of its parent's records. `subagent_history_start_ordinal` in line 0 is the `ordinal` of its own first record; answers before it are skipped. A fork with a `history_base` has no copy.
 - Injected system context (`<environment_context`, `<permissions`, `# AGENTS.md`, `<INSTRUCTIONS`) and `developer`-role messages are skipped; assistant output blocks are extracted.
 
 Parser: `parse_codex_events()`; discovery: `_discover_codex_sessions()` (both in `gaius/parsers.py`).
@@ -123,6 +126,8 @@ Ingest with `gaius codex-retire [--sessions-dir ...] [--dry-run]`, or let plain 
 - **Default (Claude)**: `~/.claude/projects/<project-hash>/*.jsonl`
 - **Default (Grok)**: `~/.grok/sessions/<urlencoded-cwd>/<uuid>/chat_history.jsonl`
 - **Default (Codex)**: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
+- **Default (OpenCode)**: `~/.local/share/opencode/opencode.db`
+- **Default (agy)**: `~/.gemini/antigravity-cli`
 - **Default (vLLM)**: `~/.gaius/sessions/<uuid>.jsonl`
 - **Convention**: UUID or timestamp-based filenames. gaius uses the filename stem as `session_uuid`.
 

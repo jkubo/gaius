@@ -20,7 +20,7 @@ Four primitives:
   task pool — a shared, claimable work queue so an incident commander can seed divided
               work and N terminals take tasks without stepping on each other.
   roster    — who is alive. NOT stored here: we read each harness's own registry
-              (Claude: ~/.claude/sessions/{pid}.json; Grok: ~/.grok/active_sessions.json),
+              (Claude, Grok, OpenCode, agy built in; Codex via config),
               add pid-liveness (registries have no GC), and join with claims.
 
 BRIGHT LINE (the cross-session-awareness protocol): automate AWARENESS, gate ACTION.
@@ -37,8 +37,10 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -47,11 +49,14 @@ from pathlib import Path
 
 from gaius import concord_checks as checks
 from gaius import message_threads
+from gaius.harness_names import HARNESSES
 
 CONCORD_DB = Path.home() / ".gaius" / "concord.db"
 SESSIONS_DIR = Path.home() / ".claude" / "sessions"
 GROK_ACTIVE_SESSIONS = Path.home() / ".grok" / "active_sessions.json"
 GROK_SESSIONS_ROOT = Path.home() / ".grok" / "sessions"
+OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+OPENCODE_BUSY_SEC = 15 * 60  # a turn that died leaves its busy mark behind for good
 
 DEFAULT_TTL_SEC = 4 * 3600        # a lease is a shift, not a squat
 UNPROVEN_LIVE_WINDOW_SEC = DEFAULT_TTL_SEC   # pid-less harness rows: see _live_without_pid
@@ -62,18 +67,22 @@ SEVERITIES = {"info", "minor", "major", "critical"}
 # Findings expire or get an owner (J 2026-11-26). Nothing ever closed an open finding, so the
 # board grew to ~2,000 open rows behind a newest-N list. `finding expire` moves an open finding
 # to `stale` once it has gone untouched (later of created_at and updated_at) for its severity's
-# TTL. Never expired: critical, any status but open (a `reviewing` row has an owner), and any
-# severity not listed here. Nothing is deleted; the reviewer field marks what expiry closed.
-FINDING_EXPIRY_DAYS = {"info": 7, "minor": 14, "major": 30}
+# TTL. Never expired: major and critical, any status but open (a `reviewing` row has an owner),
+# and any severity not listed here. Nothing is deleted; the reviewer field marks what expiry
+# closed. Major came off the timer on 2026-12-24: it had closed 657 majors nobody had checked,
+# real ones among them. An old major or critical goes on the weekly hunt (gaius-hunt-weekly).
+FINDING_EXPIRY_DAYS = {"info": 7, "minor": 14}
 FINDING_EXPIRE_REVIEWER = "auto-expire"
 # Mail (2026-09-27): directed + broadcast messages between live sessions of ANY harness.
-# The address is a roster name or session-id prefix, so Claude, Codex and Grok are reached
-# the same way—SendMessage only ever reached other Claude sessions on this box.
+# The address is a roster name or session-id prefix, so any of the five harnesses is
+# reached the same way. Claude's SendMessage only ever reached other Claude sessions.
 MSG_BODY_LIMIT = 2000             # chars per message; Grok clips hook context at 10,000
 MSG_RENDER_LIMIT = 8              # per delivery; the rest stays unread and re-rings
 BROADCAST_WINDOW_SEC = 3600       # a broadcast is news for an hour, then it is history
 DIRECT_TTL_SEC = 86400            # an undelivered direct message expires after a day
 MAIL_BROADCAST = "_all"           # doorbell filename for broadcasts
+WAKE_MAX_PER_HOUR = 10            # per recipient: two agents that wake each other stop here
+WAIT_POLL_SEC, WAIT_BUS_SEC = 2, 30   # msg wait: look at the local mailbox, ask the bus
 # pid → session id for harnesses whose tool shells carry no session env (Codex). Written
 # by the PostToolUse hook (gaius_hook_envelope.record_harness_pid), read by _self_session.
 PID_MAP_DIR = Path.home() / ".gaius" / "concord-pids"
@@ -290,6 +299,14 @@ def init_concord(path=None, *, busy_ms=15000):
             PRIMARY KEY (msg_id, session_id)
         )
     """)
+    # One row per attempt to start an idle session (msg send --wake). It is the hourly cap's
+    # memory, and says who started whom.
+    conn.execute("CREATE TABLE IF NOT EXISTS wakes (msg_id TEXT PRIMARY KEY, "
+                 "from_sid TEXT NOT NULL, to_sid TEXT NOT NULL, at TEXT NOT NULL, "
+                 "result TEXT DEFAULT '')")
+    # Leads of session graphs: append-only, replayed and hash-checked by concord_lead.
+    conn.execute("CREATE TABLE IF NOT EXISTS lead_events (seq INTEGER PRIMARY KEY, "
+                 "at TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL, hash TEXT NOT NULL)")
     if "read_at" not in {r[1] for r in conn.execute("PRAGMA table_info(msg_receipts)")}:
         try:
             conn.execute("ALTER TABLE msg_receipts ADD COLUMN read_at TEXT DEFAULT ''")
@@ -456,6 +473,52 @@ def _read_grok_registry():
     return out
 
 
+def _read_opencode_registry():
+    """OpenCode v2: top-level sessions in its sqlite database, opened read-only.
+
+    It records no pid, so a row counts as live on recent activity (_live_without_pid).
+    Title and folder are left out on purpose. Every Claude session prints roster names at
+    startup, and a title or folder can give away work the reader should not know about
+    (blind exercises, J 2026-12-27).
+    """
+    path = Path(os.environ.get("GAIUS_OPENCODE_DB", "") or OPENCODE_DB)
+    if not path.is_file():
+        return []
+    now_ms = time.time() * 1000
+    since_ms = now_ms - UNPROVEN_LIVE_WINDOW_SEC * 1000
+
+    def status(updated, busy, idle):
+        if not busy or busy <= (idle or 0):
+            return "idle"
+        return "busy" if now_ms - updated <= OPENCODE_BUSY_SEC * 1000 else "unknown"
+
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+    try:
+        rows = conn.execute(
+            "SELECT id, time_updated, time_busy, time_idle FROM session_v2 "
+            "WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated >= ? "
+            "ORDER BY time_updated DESC", (since_ms,)).fetchall()
+    finally:
+        conn.close()
+    return [{
+        "pid": 0,
+        "sessionId": sid,
+        "name": f"opencode:{sid.removeprefix('ses_')[:12]}",
+        "status": status(updated, busy, idle),
+        "cwd": "",
+        "updatedAt": datetime.fromtimestamp(updated / 1000, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ"),
+        "harness": "opencode",
+        "alive": None,
+        "liveness": "none",
+    } for sid, updated, busy, idle in rows]
+
+
+def _read_agy_registry():
+    from gaius import concord_agy
+    return concord_agy.read_registry()
+
+
 def _normalize_ts(ts):
     """Coerce a harness timestamp into this module's own format.
 
@@ -505,6 +568,22 @@ def _config_harnesses():
     if not isinstance(entries, list):
         return []
     return [e for e in entries if isinstance(e, dict) and e.get("name")]
+
+
+def _codex_last_written(home):
+    """{session id: when Codex last wrote its session file}.
+
+    The date in session_index.jsonl moves only when a thread is named, so a session at work
+    for days looked long gone. Every turn is appended to
+    sessions/YYYY/MM/DD/rollout-<start>-<id>.jsonl, in the folder of the day it began.
+    """
+    out = {}
+    for f in home.glob("sessions/*/*/*/rollout-*.jsonl"):
+        with contextlib.suppress(OSError):  # gone between the listing and the look
+            at = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc)
+            sid = f.stem[-36:]
+            out[sid] = max(out.get(sid, ""), at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+    return out
 
 
 def _declared_reader(spec):
@@ -595,6 +674,10 @@ def _declared_reader(spec):
             r = _row(ent)
             if r:
                 out.append(r)
+        if name == "codex" and out:
+            written = _codex_last_written(p.parent)
+            for r in out:
+                r["updatedAt"] = max(r["updatedAt"], written.get(r["sessionId"], ""))
         if name == PID_MAP_KIND and liveness == "none":
             # Codex appends titles to its index. A rename can be newer than
             # the first row, and an open thread can outlive its last rename.
@@ -617,8 +700,8 @@ def _declared_reader(spec):
 def _harness_adapters():
     """The adapter list the roster reads instead of a hard-coded pair of calls.
 
-    Built-in descriptors first (claude, grok — their hand-written parsers carry
-    shape quirks a generic reader should not have to know), then anything
+    Built-in descriptors first (claude, grok, opencode, agy; their hand-written parsers
+    carry shape quirks a generic reader should not have to know), then anything
     declared in config. A config entry reusing a built-in name REPLACES it, so a
     harness whose layout changes can be corrected without a release.
 
@@ -629,10 +712,12 @@ def _harness_adapters():
                 "none" the registry lists sessions but publishes no liveness
                        evidence at all (codex: id + thread_name + updated_at)
     """
-    order = ["claude", "grok"]
+    order = ["claude", "grok", "opencode", "agy"]
     by_name = {
         "claude": {"name": "claude", "reader": _read_claude_registry, "liveness": "pid"},
         "grok": {"name": "grok", "reader": _read_grok_registry, "liveness": "pid"},
+        "opencode": {"name": "opencode", "reader": _read_opencode_registry, "liveness": "none"},
+        "agy": {"name": "agy", "reader": _read_agy_registry, "liveness": "pid"},
     }
     for spec in _config_harnesses():
         nm = str(spec["name"])
@@ -717,7 +802,7 @@ def _registry_live(j):
 def _live_sessions(harness=None):
     """Live sessions from the multi-harness registry (shared by roster + the baton watcher).
 
-    harness: None (all), "claude", or "grok". Returns registry rows where pid is
+    harness: None (all) or a harness name (e.g. "claude"). Returns registry rows where pid is
     not *provably* dead — same rule as roster/status/brief. Hooks that still only
     understand one harness's transcript layout (the baton spawns Claude) pass
     harness="claude" rather than re-implementing ~/.claude/sessions/*.json.
@@ -780,6 +865,20 @@ def _match_ancestry(registry):
     return j.get("sessionId"), j.get("pid"), j.get("name") or ""
 
 
+def _agy_root_sid(agy_sid):
+    from gaius import concord_agy
+    root, found = concord_agy.root_session(agy_sid)
+    if found:
+        return root
+    return os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or agy_sid
+
+
+def _agy_self(agy_sid, by_sid):
+    root = _agy_root_sid(agy_sid)
+    j = by_sid.get(root) or {}
+    return root, j.get("pid", 0) or 0, j.get("name") or f"agy:{root[:8]}"
+
+
 def _self_session():
     """Resolve the invoking session: (session_id, pid, name).
 
@@ -795,22 +894,45 @@ def _self_session():
     registry = _read_registry()
     by_sid = {j.get("sessionId"): j for j in registry if j.get("sessionId")}
 
-    # Codex exports no session env to tool shells and its registry rows carry no pid, so
-    # the steps below cannot see it; worse, a Codex launched from Claude's Bash inherits
-    # CLAUDE_CODE_SESSION_ID and would be taken for its parent. When the nearest harness
-    # above the caller is Codex, only its hook-written pid map may name it; unmapped
-    # (before its first PostToolUse) it stays anonymous rather than borrowing an identity.
+    # A Codex launched from Claude's Bash inherits CLAUDE_CODE_SESSION_ID and would be taken
+    # for its parent, so when the nearest harness above the caller is Codex only Codex may
+    # name it. Its own env comes first (0.180 sets it for every tool shell): the background
+    # app-server runs many sessions under ONE pid, where the hook-written pid map can only
+    # name the last one that ran a tool. The map stays for a Codex without the env; unmapped,
+    # the caller is anonymous rather than borrowing an identity. No harness above at all, with
+    # Codex's env set, is a sandboxed Codex shell that cannot see its parents.
     hkind, hpids = _nearest_harness()
+    agy_sid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+    codex_sid = os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    claude_sid = (os.environ.get("CLAUDE_CODE_SESSION_ID")
+                  or os.environ.get("CLAUDE_SESSION_ID")
+                  or "")
+    grok_sid = os.environ.get("GROK_SESSION_ID") or ""
+    opencode_sid = os.environ.get("OPENCODE_SESSION_ID") or ""
+
+    if hkind == "agy":
+        if agy_sid:
+            return _agy_self(agy_sid, by_sid)
+        return (f"shell-{os.getppid()}", os.getppid(), os.environ.get("USER", "shell"))
+    if hkind == "" and agy_sid:
+        if codex_sid or claude_sid or grok_sid or opencode_sid:
+            return (f"shell-{os.getppid()}", os.getppid(), os.environ.get("USER", "shell"))
+        return _agy_self(agy_sid, by_sid)
+
+    if codex_sid and hkind in (PID_MAP_KIND, ""):
+        j = by_sid.get(codex_sid) or {}
+        return codex_sid, 0, j.get("name") or codex_sid[:12]
+    if hkind == "opencode":  # one server runs every session, and names it in each tool shell
+        if opencode_sid:
+            j = by_sid.get(opencode_sid) or {}
+            return opencode_sid, 0, j.get("name") or opencode_sid[:16]
+        return (f"shell-{os.getppid()}", os.getppid(), os.environ.get("USER", "shell"))
     if hkind == PID_MAP_KIND:
         hit = _pid_map_session(by_sid, chain=hpids)
         if hit:
             return hit
         return (f"shell-{os.getppid()}", os.getppid(), os.environ.get("USER", "shell"))
 
-    claude_sid = (os.environ.get("CLAUDE_CODE_SESSION_ID")
-                  or os.environ.get("CLAUDE_SESSION_ID")
-                  or "")
-    grok_sid = os.environ.get("GROK_SESSION_ID") or ""
     in_grok = bool(os.environ.get("GROK_AGENT"))
 
     # Harness-native env only — dual-harness hosts often leak the other CLI's vars.
@@ -843,9 +965,10 @@ def _self_session():
 def _harness_kind(comm):
     """Which harness a process name belongs to, by PREFIX. Live names on this box:
     `claude`; `codex` plus helpers like `codex-code-mode-host`; `grok-jkubo` (the `grok`
-    command is a bash wrapper that execs it) and `grok-tessera` (the fenced executor).
+    command is a bash wrapper that execs it) and `grok-tessera` (the fenced executor);
+    `opencode` and `opencode-pty`, the parent of its tool shells; `agy`.
     MUST match gaius_hook_envelope.harness_kind (pinned by test)."""
-    for kind in ("claude", "codex", "grok"):
+    for kind in HARNESSES:
         if comm == kind or comm.startswith(kind + "-"):
             return kind
     return ""
@@ -1197,8 +1320,14 @@ def _concord_claims(ns):
 
 
 def _concord_roster(ns):
+    from gaius import concord_lead  # imports this module back
     conn = init_concord(ns.db or None)
     live_claims = _active_claims(conn)
+    seats, seat_error = {}, ""
+    try:
+        seats = concord_lead.labels(conn)
+    except concord_lead.StateError as e:
+        seat_error = f"LEAD state error: {e}"
     conn.close()
     by_session = {}
     for c in live_claims:
@@ -1218,6 +1347,7 @@ def _concord_roster(ns):
                     "name": j.get("name"), "status": j.get("status"),
                     "cwd": j.get("cwd"), "harness": j.get("harness", "?"),
                     "claims": by_session.get(j.get("sessionId"), []),
+                    "seat": seat_error or seats.get(j.get("sessionId"), ""),
                     "self": j.get("sessionId") == sid_self,
                     # Consumers must be able to tell the tail apart: an expired
                     # row is context, never an answer to "is this seat taken".
@@ -1227,6 +1357,8 @@ def _concord_roster(ns):
                + [_jrow(j, False) for j in expired])
         print(json.dumps(out, indent=2))
         return
+    if seat_error:
+        print(f"{_C['red']}{seat_error}{_C['reset']}", file=sys.stderr)
     if not sessions and not expired and not remote:
         print("no live sessions in the registry")
         return
@@ -1245,12 +1377,13 @@ def _concord_roster(ns):
         address = f"  {j['sessionId']}" if getattr(ns, "msub", "") == "sessions" else ""
         claims = by_session.get(j.get("sessionId"), [])
         cstr = f"  holds: {', '.join(claims)}" if claims else ""
-        h = (j.get("harness") or "?")[:6]
-        print(f"  {mark} [{h:<6}] {j.get('name', '?')[:36]:<36} "
+        h = (j.get("harness") or "?")[:8]
+        print(f"  {mark} [{h:<8}] {j.get('name', '?')[:36]:<36} "
               f"{j.get('status', '?'):<8} pid {j.get('pid', 0):<8}"
+              f"{seats.get(j.get('sessionId'), '')}"
               f"{_C['yellow']}{cstr}{_C['reset']}{address}")
     if remote:
-        print(f"\n  {len(remote)} more on the cluster bus:")
+        print(f"\n  {len(remote)} more on the cluster bus (other hosts):")
         for j in remote:
             where = " · ".join(x for x in (j.get("repo"), j.get("branch")) if x)
             address = f"  {j['sessionId']}" if getattr(ns, "msub", "") == "sessions" else ""
@@ -1259,10 +1392,10 @@ def _concord_roster(ns):
     if expired:
         print(f"    {_C['dim']}last {len(expired)} expired:{_C['reset']}")
         for j in expired:
-            h = (j.get("harness") or "?")[:6]
+            h = (j.get("harness") or "?")[:8]
             age = _age_sec(j.get("updatedAt") or "")
             when = f"{_fmt_age(age)} ago" if age else "age unknown"
-            print(f"    {_C['dim']}  [{h:<6}] {j.get('name', '?')[:36]:<36} "
+            print(f"    {_C['dim']}  [{h:<8}] {j.get('name', '?')[:36]:<36} "
                   f"{when}{_C['reset']}")
     # Orphan detection keys on the LIVE set only — a claim whose holder is in the
     # expired tail is precisely an orphan, and must still be reported as one.
@@ -1420,7 +1553,7 @@ def _concord_finding_expire(ns):
             tiers = ", ".join(f"{s} {sum(1 for p in plan if p[1] == s)} (>={d}d)"
                               for s, d in FINDING_EXPIRY_DAYS.items())
             print(f"concord finding expire: {len(plan)} of {n_open} open finding(s) past their "
-                  f"TTL: {tiers}; {n_open - len(plan)} stay open (critical never expires)")
+                  f"TTL: {tiers}; {n_open - len(plan)} stay open (major and critical never expire)")
             if unreadable:
                 print(f"  {unreadable} kept open: a timestamp that does not parse")
             now_dt = datetime.now(timezone.utc)
@@ -1556,7 +1689,7 @@ def _remote_key(conn, tid):
 
 
 def _seat():
-    """Return the board identity derived from the nearest harness."""
+    """The board's name for the harness this runs under: claudeus, grokus or codexus."""
     kind = _nearest_harness()[0]
     return kind + "us" if kind else ""
 
@@ -2517,10 +2650,101 @@ def _render_mail(mail, unread=0):
     return out
 
 
+def _sleeping_codex(to, self_sid):
+    """_resolve_recipient among Codex sessions that are NOT live. Codex keeps every session on
+    disk and can start one again, so "not running" is not "gone". By name from its index, or
+    by full id: a `codex exec` session is in no index."""
+    rows = [j for j in _read_registry() if j.get("harness") == "codex"]
+    if re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", to) \
+            and not any(j.get("sessionId") == to for j in rows):
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        if any(home.glob(f"sessions/*/*/*/rollout-*-{to}.jsonl")):
+            rows.append({"sessionId": to, "name": to[:12], "harness": "codex"})
+    return _resolve_recipient(to, self_sid, live=rows)
+
+
+def _wake(conn, mail, harness):
+    """Start the recipient of `mail` on it. (started, one line saying what happened).
+
+    Codex: `codex queue` hands a session one turn, whether it is closed, in the
+    background or open in a window. An open window runs the turn itself, with its own
+    settings. Otherwise Codex's background server runs it READ-ONLY, whatever the session was
+    started with, and it must ask for more (measured 2026-12-24, codex 0.180). OpenCode: its
+    background server runs the turn, with the session's own settings. A Claude
+    session cannot be started from outside; it waits for its mail (`msg wait`). The turn's
+    text is the same notice the hooks deliver, never the body."""
+    if harness == "agy":
+        return False, ("cannot start an agy session from outside: it sees this at its next "
+                       "prompt, or at once when `gaius concord msg wait` runs in its background")
+    if harness not in ("codex", "opencode"):
+        return False, (f"cannot start a {harness or 'non-Codex'} session from outside: it "
+                       "sees this at its next prompt, or at once if it runs `msg wait`")
+    exe = shutil.which("codex")
+    if harness == "codex" and not exe:
+        return False, "no codex command on this machine"
+    to_sid = mail["to_sid"]
+    conn.execute("BEGIN IMMEDIATE")  # count and reserve together: parallel senders share the cap
+    n = conn.execute("SELECT COUNT(*) FROM wakes WHERE to_sid = ? AND at > ?",
+                     (to_sid, _utc_ago(3600))).fetchone()[0]
+    if n >= WAKE_MAX_PER_HOUR:
+        conn.rollback()
+        return False, (f"it was already started {n} times this hour (limit {WAKE_MAX_PER_HOUR}). "
+                       "Two agents may be looping")
+    conn.execute("INSERT INTO wakes (msg_id, from_sid, to_sid, at) VALUES (?,?,?,?)",
+                 (mail["id"], mail["from_sid"], to_sid, _utcnow()))
+    conn.commit()
+    text = "\n".join(_render_mail([mail]) + [
+        "You were started to handle this. Your own instructions and limits still apply. "
+        f'Reply with `gaius concord msg send {mail["from_sid"]} "..." --reply-to {mail["id"][:8]}`.'])
+    if harness == "opencode":
+        ok, out = _wake_opencode(conn, mail, text)
+        conn.execute("UPDATE wakes SET result = ? WHERE msg_id = ?", ("started" if ok else out[-300:], mail["id"]))
+        conn.commit()
+        return ok, out
+    try:
+        r = subprocess.run([exe, "queue", "--thread", to_sid, "--message", text, "--resume"],
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        out = _CTRL.sub("", (r.stdout + r.stderr)).strip()
+        # An open window holds the session's writer lock and runs the queued turn itself.
+        ok = r.returncode == 0 and ("could not resume" not in out or "active writer" in out)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        ok, out = False, str(e)
+    conn.execute("UPDATE wakes SET result = ? WHERE msg_id = ?",
+                 ("started" if ok else out[-300:], mail["id"]))
+    conn.commit()
+    return ok, "started on it" if ok else f"codex queue failed: {out[-200:]}"
+
+
+def _wake_opencode(conn, mail, text):
+    """The turn it starts looks for mail at its first step, and would show this notice again. So it
+    counts as noticed from here on, and as not noticed when the start failed."""
+    from gaius import concord_opencode
+    key = (mail["id"], mail["to_sid"])
+    noticed = conn.execute("INSERT OR IGNORE INTO msg_receipts (msg_id, session_id, delivered_at, boundary) "
+                           "VALUES (?,?,?,'tool')", (*key, _utcnow())).rowcount
+    conn.commit()
+    state, why = concord_opencode.wake(conn, mail["to_sid"], text)
+    if state == "started":
+        _mark_unread(conn, mail["to_sid"], True)
+    elif noticed:
+        conn.execute("DELETE FROM msg_receipts WHERE msg_id = ? AND session_id = ? "
+                     "AND COALESCE(read_at, '') = ''", key)
+        conn.commit()
+        _ring(conn, mail["to_sid"])
+    return bool(state), why
+
+
 def _harness_of(sid):
     for j in _read_registry():
         if j.get("sessionId") == sid:
             return j.get("harness") or ""
+    if sid == (os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")):
+        return "codex"  # a `codex exec` session is in no registry
+    if sid == os.environ.get("OPENCODE_SESSION_ID"):
+        return "opencode"  # not in the registry while its database is locked
+    agy_sid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+    if agy_sid and sid and (sid == agy_sid or sid == _agy_root_sid(agy_sid)):
+        return "agy"
     return "grok" if os.environ.get("GROK_AGENT") else ""
 
 
@@ -2547,8 +2771,8 @@ def _concord_msg_thread(ns):
     return 0
 
 
-def _concord_msg_wait(ns):
-    """One foreground wait. No agent launch, mail body or receipt."""
+def _concord_messages_wait(ns):
+    """One bounded foreground wait for `gaius messages wait`. No agent launch, mail body or receipt."""
     if not 0 <= ns.timeout <= 300 or (ns.pull and not ns.timeout):
         print("timeout must be 0–300 seconds, at least 1 with --pull", file=sys.stderr)
         return 2
@@ -2629,9 +2853,19 @@ def _concord_msg_send(ns):
     if required and not bus:
         print("required bus unavailable or disabled for this mailbox", file=sys.stderr)
         return 1
+    wake = bool(getattr(ns, "wake", False))
+    if wake and ns.to in ("*", "all"):
+        print(f"{_C['red']}not sent:{_C['reset']} --wake starts one session, never all of them",
+              file=sys.stderr)
+        return 2
     local = _live_sessions()
     try:
-        to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid, local, exact=is_reply)
+        try:
+            to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid, local, exact=is_reply)
+        except ValueError as e:
+            if not (wake and str(e).startswith("no live session")):
+                raise
+            to_sid, to_name, to_harness, to_status = _sleeping_codex(ns.to, sid)
     except ValueError as e:
         # Nobody on this host by that name: ask the cluster bus, which knows every
         # session on every host that syncs. Ambiguity and self-addressing stay local errors.
@@ -2640,10 +2874,23 @@ def _concord_msg_send(ns):
         try:
             if not remote:
                 raise e
-            to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid, remote, exact=is_reply)
+            to_sid, to_name, to_harness, to_status = _resolve_recipient(ns.to, sid, live=remote, exact=is_reply)
         except ValueError as e2:
             print(f"{_C['red']}not sent:{_C['reset']} {e2}", file=sys.stderr)
             return 1
+    from gaius import concord_agy, concord_lead, concord_opencode  # they import this module back
+    conn = init_concord(ns.db or None)
+    blocked = concord_lead.mail_block(conn, sid, to_sid)
+    if not blocked and to_harness == "opencode":
+        why = concord_opencode.refusal(conn, to_sid)
+        blocked = why and f"{to_name} {why}"
+    if not blocked and to_harness == "agy":
+        why = concord_agy.refusal(conn, to_sid)
+        blocked = why and f"{to_name} {why}"
+    conn.close()
+    if blocked:
+        print(f"{_C['red']}not sent:{_C['reset']} {blocked}", file=sys.stderr)
+        return 1
     mid = str(uuid.uuid4())
     from_harness = _harness_of(sid)
     remote_to = to_harness.startswith(BUS_HARNESS_PREFIX)
@@ -2655,9 +2902,6 @@ def _concord_msg_send(ns):
         # msg_id makes that a no-op (INSERT OR IGNORE on the same id).
         try:
             result = _bus_send(sid, name, from_harness, to_sid, body, mid, ns.urgent, ns.reply_to)
-            # Older services acknowledge with an empty 2xx. Only the explicit
-            # ledger mode requires an entry ID. Treating a successful POST as
-            # a failed send invites the user to duplicate an accepted message.
             entry_id = result.get("id") if isinstance(result, dict) else None
             if not isinstance(entry_id, str) or not entry_id.strip():
                 entry_id = None
@@ -2677,9 +2921,8 @@ def _concord_msg_send(ns):
             mirrored = "local only (bus unreachable)"
             _mail_log(f"bus mirror failed for {mid}: {str(e)[:120]}")
     local_notice = not remote_to or to_harness == BUS_HARNESS_PREFIX + os.uname().nodename
+    woke, wake_note = None, ""
     with contextlib.closing(init_concord(ns.db or None)) as conn:
-        # The recipient may have pulled this same POST into our shared DB
-        # before the HTTP response arrived. Keep its copy and receipts intact.
         inserted = conn.execute(
             "INSERT INTO messages (id, from_sid, from_name, from_harness, to_sid, to_name, body, "
             "urgent, reply_to, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
@@ -2695,23 +2938,85 @@ def _concord_msg_send(ns):
         conn.commit()
         if local_notice:
             _ring(conn, to_sid)
+        if wake:
+            woke, wake_note = _wake(conn, {
+                "id": mid, "from_sid": sid, "from_name": name, "from_harness": from_harness,
+                "to_sid": to_sid, "urgent": ns.urgent}, to_harness)
+    stale_warn = ""
+    if to_harness == "agy":
+        to_pid = next((j.get("pid", 0) for j in _read_registry() if j.get("sessionId") == to_sid), 0)
+        stale_warn = concord_agy.stale_hooks_warning(to_pid)
+        if stale_warn:
+            print(f"  {_C['yellow']}warning:{_C['reset']} {to_name} {stale_warn}", file=sys.stderr)
     if ns.json:
-        print(json.dumps({"id": mid, "to_sid": to_sid, "to_name": to_name,
-                          "to_harness": to_harness, "from_sid": sid, "bus": mirrored,
-                          "bus_entry_id": entry_id}))
-        return 0
+        payload = {"id": mid, "to_sid": to_sid, "to_name": to_name,
+                   "to_harness": to_harness, "from_sid": sid, "bus": mirrored,
+                   "bus_entry_id": entry_id, "woke": woke, "wake_note": wake_note}
+        if stale_warn:
+            payload["warning"] = stale_warn
+        print(json.dumps(payload))
+        return 0 if woke is not False else 3
     dest = "every live session" if to_sid == "*" else f"{to_name} [{to_harness or '?'}]"
     print(f"{_C['green']}✉ sent{_C['reset']} {mid[:8]} → {dest}"
           + (f" · {mirrored}" if mirrored else ""))
+    if wake:
+        if woke:
+            print(f"  {to_name} was {wake_note}. For the answer, run in the background: "
+                  "gaius concord msg wait")
+            return 0
+        print(f"  {_C['yellow']}not started:{_C['reset']} {wake_note}. The message is in its "
+              "mailbox", file=sys.stderr)
+        return 3
     if not local_notice:
         print(f"  {_C['dim']}via the cluster bus: the recipient can pull it at its next sync{_C['reset']}")
         return 0
     print(f"  {_C['dim']}lands at its next tool call if working · before it stops if finishing "
           f"a turn · parked: once prompted, at its first tool call or Stop{_C['reset']}")
     if to_status and to_status != "busy":
-        print(f"  {_C['yellow']}{to_name} is {to_status}{_C['reset']}—no hook fires until "
-              f"it gets a prompt; there is no wake path yet")
+        if to_harness == "agy":
+            print(f"  {_C['yellow']}{to_name} is {to_status}{_C['reset']}—sees this at its next "
+                  "prompt, or at once when `gaius concord msg wait` runs in its background")
+        else:
+            print(f"  {_C['yellow']}{to_name} is {to_status}{_C['reset']}—no hook fires until "
+                  "it gets a prompt" + ("; --wake starts it" if to_harness in ("codex", "opencode") else ""))
     return 0
+
+
+def _concord_msg_wait(ns):
+    """Block until this session has unread direct mail, print the notice, exit 0; exit 1 when
+    the time is up. Run as a background task it is how an idle Claude session is woken: its
+    harness starts a turn when the task ends. Marks nothing, so `msg read` still has it all."""
+    sid = ns.session or _self_session()[0]
+    if sid.startswith("shell-"):
+        print("no session identity here, so no mail can be addressed to it", file=sys.stderr)
+        return 2
+    conn = init_concord(ns.db or None)
+    end = time.monotonic() + ns.timeout
+    bus = time.monotonic() if _bus_enabled(ns) and _bus_cfg()[0] else None
+    keys = ("id", "from_sid", "from_name", "from_harness", "to_sid", "urgent")
+    try:
+        while True:
+            rows = conn.execute(
+                f"SELECT {', '.join('m.' + k for k in keys)} FROM messages m "
+                "LEFT JOIN msg_receipts r ON r.msg_id = m.id AND r.session_id = ? "
+                "WHERE m.to_sid = ? AND m.created_at > ? AND COALESCE(r.read_at, '') = '' "
+                "ORDER BY m.created_at ASC LIMIT 50",
+                (sid, sid, _utc_ago(DIRECT_TTL_SEC))).fetchall()
+            if rows:
+                print("\n".join(_render_mail([dict(zip(keys, r)) for r in rows])))
+                return 0
+            now = time.monotonic()
+            if now >= end:
+                print(f"no mail in {ns.timeout}s")
+                return 1
+            if bus is not None and now >= bus:  # mail from another host is only on the bus
+                bus = now + WAIT_BUS_SEC
+                with contextlib.suppress(Exception):
+                    if _bus_pull(conn, sid):
+                        continue
+            time.sleep(min(WAIT_POLL_SEC, end - now))
+    finally:
+        conn.close()
 
 
 def _mail_preview(body, limit):
@@ -3317,7 +3622,7 @@ def _concord_sync(ns):
 
 
 # Review states ranked so a dedup merge can only move a finding forward. "stale" came
-# from a one-off bulk sweep (09-04, reviewer=operator) and must never displace a real
+# from a one-off bulk sweep (09-04, reviewer=claudeus) and must never displace a real
 # confirmed/refuted review.
 _FINDING_RANK = {"confirmed": 4, "refuted": 4, "reviewing": 3, "stale": 2, "open": 1}
 
@@ -3705,13 +4010,16 @@ def _concord_handoff(ns):
         _print_spawn(_spawn_successor(skill, sid, handoff_path, os.getcwd()))
 
 
-def _message_actions(parser):
+def _message_actions(parser, *, concord_mode=False):
     actions = parser.add_subparsers(dest="msub", required=True)
     sessions = actions.add_parser("sessions", help="show session names, IDs and availability")
     sessions.add_argument("--json", action="store_true")
     send = actions.add_parser("send", help="write to a session ID, a unique name or '*'")
     send.add_argument("to")
     send.add_argument("--reply-to", default="", help="parent message ID")
+    if concord_mode:
+        send.add_argument("--wake", action="store_true",
+                          help="also start the recipient if it is idle or closed (Codex), or parked (OpenCode)")
     reply = actions.add_parser("reply", help="answer one incoming direct message by ID")
     reply.add_argument("message")
     for action in (send, reply):
@@ -3722,10 +4030,17 @@ def _message_actions(parser):
                             help="withhold local delivery unless the shared service returns an entry ID")
     inbox = actions.add_parser("inbox", help="peek at mail without marking it read")
     inbox.add_argument("--all", action="store_true", help="include read mail")
-    wait = actions.add_parser("wait", help="wait once for an unread direct message ID")
-    wait.add_argument("--reply-to", help="only accept a reply from this outgoing message's recipient")
-    wait.add_argument("--timeout", type=int, default=30, help="0–300 seconds, default 30")
-    wait.add_argument("--pull", action="store_true", help="also poll the configured shared inbox")
+    if concord_mode:
+        wait = actions.add_parser("wait", help="block until mail for this session arrives (run it in "
+                                               "the background to be woken by the answer)")
+        wait.add_argument("--timeout", type=int, default=1800, help="seconds (default 1800)")
+        wait.add_argument("--session", default="")
+    else:
+        wait = actions.add_parser("wait", help="wait once for an unread direct message ID")
+        wait.add_argument("--reply-to", help="only accept a reply from this outgoing message's recipient")
+        wait.add_argument("--timeout", type=int, default=30, help="0–300 seconds, default 30")
+        wait.add_argument("--pull", action="store_true", help="also poll the configured shared inbox")
+        wait.add_argument("--json", action="store_true")
     read = actions.add_parser("read", help="print unread mail and mark it read")
     sent = actions.add_parser("sent", help="show outgoing mail and local receipts")
     thread = actions.add_parser("thread", help="inspect a direct conversation without marking it read")
@@ -3734,22 +4049,30 @@ def _message_actions(parser):
         action.add_argument("--session", default="", help="select a local session by full ID")
     for action in (inbox, read, sent, thread):
         action.add_argument("--limit", type=int, default=100 if action is thread else 20)
-    for action in (send, reply, inbox, sent, thread, wait):
+    for action in (send, reply, inbox, sent, thread):
         action.add_argument("--json", action="store_true")
 
 
-def _run_messages(ns):
-    return {"sessions": _concord_roster, "send": _concord_msg_send, "reply": _concord_msg_send,
-            "inbox": _concord_msg_inbox, "read": _concord_msg_read, "sent": _concord_msg_sent,
-            "thread": _concord_msg_thread, "wait": _concord_msg_wait}[ns.msub](ns)
+def _run_messages(ns, *, concord_mode=False):
+    handlers = {
+        "sessions": _concord_roster,
+        "send": _concord_msg_send,
+        "reply": _concord_msg_send,
+        "inbox": _concord_msg_inbox,
+        "read": _concord_msg_read,
+        "sent": _concord_msg_sent,
+        "thread": _concord_msg_thread,
+        "wait": _concord_msg_wait if concord_mode else _concord_messages_wait,
+    }
+    return handlers[ns.msub](ns)
 
 
 def cmd_messages(args):
     """Coordinate work with other sessions through the existing Concord mailbox."""
     parser = argparse.ArgumentParser(prog="gaius messages", description=cmd_messages.__doc__)
     parser.add_argument("--db", default="", help="use an isolated mailbox with no network")
-    _message_actions(parser)
-    return _run_messages(parser.parse_args(args))
+    _message_actions(parser, concord_mode=False)
+    return _run_messages(parser.parse_args(args), concord_mode=False)
 
 
 def cmd_concord(args):
@@ -3762,6 +4085,8 @@ def cmd_concord(args):
       gaius concord steal    <resource> [--note N] [--ttl S] take over a held lease
       gaius concord release  <resource> | --all              release lease(s)
       gaius concord claims   [--json]                        list active leases
+      gaius concord lead     grant GRAPH SESSION --quote Q --where W | seat | unseat | revoke | list
+      gaius concord lead     send GRAPH notice|ask|answer|handoff|stop TEXT | inbox
       gaius concord finding  add --summary S [--files a,b] [--severity info|minor|major|critical]
       gaius concord finding  list [--status S] [--limit N]
       gaius concord finding  review <id-prefix> --status confirmed|refuted|reviewing
@@ -3805,6 +4130,10 @@ def cmd_concord(args):
     pro = sub.add_parser("roster", help="live sessions + claims held")
     pro.add_argument("--json", action="store_true")
 
+    from gaius import concord_lead, concord_tree  # both import this module back
+    concord_lead.add_parser(sub)
+    concord_tree.add_parser(sub)
+
     pf = sub.add_parser("finding", help="publish/review findings")
     fsub = pf.add_subparsers(dest="fsub", required=True)
     pfa = fsub.add_parser("add")
@@ -3827,7 +4156,7 @@ def cmd_concord(args):
     pfr.add_argument("--reviewer", default="")
     ttls = ", ".join(f"{s} {d}d" for s, d in FINDING_EXPIRY_DAYS.items())
     pfe = fsub.add_parser("expire", help=f"move open findings past their severity's TTL "
-                                         f"({ttls}; critical never) to stale; dry run by default")
+                                         f"({ttls}; major and critical never) to stale; dry run by default")
     pfe.add_argument("--apply", action="store_true", help="write the change")
 
     pt = sub.add_parser("task", help="shared claimable task pool")
@@ -3919,8 +4248,8 @@ def cmd_concord(args):
     pbr.add_argument("--boundary", choices=["prompt", "tool", "stop"], default="",
                      help="which hook is asking; mail notices ONLY when set (see _deliver_now)")
 
-    pms = sub.add_parser("msg", help="message live sessions of any harness (claude/codex/grok)")
-    _message_actions(pms)
+    pms = sub.add_parser("msg", help="message live sessions of any harness")
+    _message_actions(pms, concord_mode=True)
 
     pdd = sub.add_parser("dedup", help="collapse duplicate findings in the local db (dry run by default)")
     pdd.add_argument("--apply", action="store_true",
@@ -3955,6 +4284,10 @@ def cmd_concord(args):
         return _concord_claims(ns)
     if ns.sub == "roster":
         return _concord_roster(ns)
+    if ns.sub == "lead":
+        return concord_lead.cmd(ns)
+    if ns.sub == "tree":
+        return concord_tree.cmd(ns)
     if ns.sub == "finding":
         if ns.fsub == "add":
             return _concord_finding_add(ns)
@@ -3971,7 +4304,7 @@ def cmd_concord(args):
     if ns.sub == "brief":
         return _concord_brief(ns)
     if ns.sub == "msg":
-        return _run_messages(ns)
+        return _run_messages(ns, concord_mode=True)
     if ns.sub == "sync":
         return _concord_sync(ns)
     if ns.sub == "dedup":

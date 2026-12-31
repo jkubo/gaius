@@ -260,10 +260,10 @@ def test_quote_yaml_colon_scalars_quotes_description():
 def test_agy_stub_keeps_body_quotes_colon_description():
     src = SKILL_SRC.replace(
         "description: Demo skill — picker text that must survive.",
-        "description: APP gate: never ./deploy.sh.",
+        "description: JDT gate: never ./deploy.sh.",
     )
     stub = _agy_stub_content({"full_text": src})
-    assert 'description: "APP gate: never ./deploy.sh."' in stub
+    assert 'description: "JDT gate: never ./deploy.sh."' in stub
     assert stub.endswith("Body line.\n")
 
 def test_cmd_commands_agy_writes_yaml_safe_file(tmp_path, monkeypatch):
@@ -311,3 +311,128 @@ def test_cmd_commands_agy_is_idempotent(tmp_path, monkeypatch, capsys):
     cmd_commands(["--all", "--agy"])
     out = capsys.readouterr().out
     assert "unchanged" in out
+
+
+def test_cmd_commands_agy_check_ok_missing_differs_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    skills_dir = tmp_path / "skills"
+    src_a = _write_skill(skills_dir, "alpha", SKILL_SRC.replace("name: demo", "name: alpha"))
+    _write_skill(skills_dir, "beta", SKILL_SRC.replace("name: demo", "name: beta"))
+    wired_dir = tmp_path / "claude" / "skills"
+    agy_dir = tmp_path / "agy" / "skills"
+    monkeypatch.setattr(_core, "SKILLS_DIR", skills_dir)
+    monkeypatch.setattr(_core, "CLAUDE_SKILLS_DIR", wired_dir)
+    monkeypatch.setattr(_core, "CLAUDE_COMMANDS_DIR", tmp_path / "claude" / "commands")
+    monkeypatch.setattr(_core, "AGY_SKILLS_DIR", agy_dir)
+
+    # Without --agy: says what it needs and writes nothing
+    assert cmd_commands(["--all", "--check"]) == 2
+    assert "--agy" in capsys.readouterr().err
+    assert not wired_dir.exists() and not agy_dir.exists()
+
+    # Missing dir: exit 1, names both skills, writes nothing
+    assert cmd_commands(["--all", "--agy", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert "alpha" in out and "beta" in out
+    assert not wired_dir.exists() and not agy_dir.exists()
+
+    # After sync: exit 0
+    cmd_commands(["--all", "--agy"])
+    capsys.readouterr()
+    assert cmd_commands(["--all", "--agy", "--check"]) == 0
+    capsys.readouterr()
+
+    # Links and folders of others are listed at most, never a failure
+    other_dir = agy_dir / "omarchy-custom"
+    other_dir.mkdir()
+    (other_dir / "SKILL.md").write_text("other")
+    ext_target = tmp_path / "external-skill"
+    ext_target.mkdir()
+    (agy_dir / "linked-other").symlink_to(ext_target)
+    assert cmd_commands(["--all", "--agy", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "omarchy-custom" in out and "linked-other" in out
+
+    # Differs: exit 1, names the drifted skill, writes nothing
+    (agy_dir / "alpha" / "SKILL.md").write_text("stale copy\n")
+    assert cmd_commands(["--all", "--agy", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert "alpha" in out and "beta" not in out
+    assert (agy_dir / "alpha" / "SKILL.md").read_text() == "stale copy\n"
+
+    # Symlink replacing a synced skill counts as drift and is not overwritten
+    (agy_dir / "alpha" / "SKILL.md").unlink()
+    (agy_dir / "alpha" / "SKILL.md").symlink_to(src_a)
+    assert cmd_commands(["--all", "--agy", "--check"]) == 1
+    assert "alpha" in capsys.readouterr().out
+    assert (agy_dir / "alpha" / "SKILL.md").is_symlink()
+
+    # Missing single skill: exit 1, names it, creates nothing
+    (agy_dir / "alpha" / "SKILL.md").unlink()
+    (agy_dir / "alpha" / "SKILL.md").write_text(_agy_stub_content({"full_text": src_a.read_text()}))
+    (agy_dir / "beta" / "SKILL.md").unlink()
+    assert cmd_commands(["--all", "--agy", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert "beta" in out and "alpha" not in out
+    assert not (agy_dir / "beta" / "SKILL.md").exists()
+
+
+def test_nightly_sync_runs_agy_commands_and_check_without_aborting(tmp_path):
+    import os
+    import subprocess
+    from pathlib import Path
+
+    nightly = Path(__file__).resolve().parents[2] / "hooks" / "gaius-nightly-sync"
+    if not nightly.exists():
+        import pytest
+        pytest.skip("monorepo nightly sync script not present in standalone package")
+    lines = nightly.read_text().splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith("# 5a-codex."))
+    end = next(i for i, l in enumerate(lines) if l.startswith("# 5a-hooks."))
+    block = tmp_path / "5a-codex.sh"
+    block.write_text("\n".join(lines[start:end]) + "\n")
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    log = tmp_path / "calls.log"
+    stub = stub_bin / "gaius"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$STUB_LOG\"\n"
+        "if [[ \"$*\" == \"$FAIL_ARGS\" ]]; then echo boom >&2; exit 1; fi\n"
+        "echo ok\n"
+    )
+    stub.chmod(0o755)
+
+    def run(fail_args=""):
+        log.unlink(missing_ok=True)
+        env = {
+            "HOME": str(tmp_path),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+            "STUB_LOG": str(log),
+            "FAIL_ARGS": fail_args,
+        }
+        r = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; LOG_PREFIX="[t]"; source "$1"; echo SENTINEL', "_", str(block)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        return r.returncode, r.stdout + r.stderr, log.read_text().splitlines() if log.exists() else []
+
+    rc, out, calls = run()
+    assert rc == 0 and "SENTINEL" in out
+    assert calls == [
+        "commands --all --codex",
+        "commands --all --agy",
+        "commands --all --agy --check",
+    ]
+    assert "NIGHTLY_AGY_SKILLS_FAILED" not in out
+
+    # Failing sync logs marker, does not stop the nightly, and --check still runs
+    rc, out, calls = run("commands --all --agy")
+    assert rc == 0 and "SENTINEL" in out
+    assert "NIGHTLY_AGY_SKILLS_FAILED gaius commands --all --agy\n" in out
+    assert calls[-1] == "commands --all --agy --check"
+
+    # Failing --check logs marker and does not stop the nightly
+    rc, out, calls = run("commands --all --agy --check")
+    assert rc == 0 and "SENTINEL" in out
+    assert "NIGHTLY_AGY_SKILLS_FAILED gaius commands --all --agy --check" in out

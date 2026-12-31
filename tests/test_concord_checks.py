@@ -9,7 +9,7 @@ import pytest
 import gaius.concord as cc
 import gaius.concord_checks as ck
 
-PROJECT, MEMBER, ROLE = "app-example-oauth", "user:ken@example.com", "roles/oauthconfig.editor"
+PROJECT, MEMBER, ROLE = "jdt-example-oauth", "user:ken@example.com", "roles/oauthconfig.editor"
 
 
 def _policy(*bindings):
@@ -44,8 +44,8 @@ def test_iam_binding_refuses_arguments_outside_the_grammar(args):
 
 
 @pytest.mark.parametrize("ref,keys", [
-    ("../etc/passwd", []), ("app", []), ("app/Bad_Name", []), ("app/ok", ["$(id)"]),
-    ("app/ok", ["a b"]),
+    ("../etc/passwd", []), ("jdt", []), ("jdt/Bad_Name", []), ("jdt/ok", ["$(id)"]),
+    ("jdt/ok", ["a b"]),
 ])
 def test_k8s_secret_refuses_arguments_outside_the_grammar(ref, keys):
     with pytest.raises(ck.CheckError):
@@ -87,21 +87,21 @@ def _es(ready="True", reason="SecretSynced", target=""):
 
 
 def test_k8s_secret_checks_ready_and_key_names_never_values():
-    spec = ck.k8s_secret_synced("app/api-env", ["A_KEY", "B_KEY"])
+    spec = ck.k8s_secret_synced("jdt/api-env", ["A_KEY", "B_KEY"])
     secret = json.dumps({"data": {"A_KEY": "c2VjcmV0LXZhbHVl", "B_KEY": "eA=="}})
-    sh = _Sh({("kubectl", "-n", "app", "get", "externalsecret"): (0, _es(target="api-secret"), ""),
-              ("kubectl", "-n", "app", "get", "secret"): (0, secret, "")})
+    sh = _Sh({("kubectl", "-n", "jdt", "get", "externalsecret"): (0, _es(target="api-secret"), ""),
+              ("kubectl", "-n", "jdt", "get", "secret"): (0, secret, "")})
     verdict, ev = ck.run(spec, sh=sh)
     assert verdict == ck.PASS and "c2VjcmV0" not in ev and "secret-value" not in ev
-    assert sh.calls[1] == ["kubectl", "-n", "app", "get", "secret", "api-secret", "-o", "json"]
-    missing = _Sh({("kubectl", "-n", "app", "get", "externalsecret"): (0, _es(), ""),
-                   ("kubectl", "-n", "app", "get", "secret"): (0, json.dumps({"data": {"A_KEY": "x"}}), "")})
+    assert sh.calls[1] == ["kubectl", "-n", "jdt", "get", "secret", "api-secret", "-o", "json"]
+    missing = _Sh({("kubectl", "-n", "jdt", "get", "externalsecret"): (0, _es(), ""),
+                   ("kubectl", "-n", "jdt", "get", "secret"): (0, json.dumps({"data": {"A_KEY": "x"}}), "")})
     verdict, ev = ck.run(spec, sh=missing)
     assert verdict == ck.FAIL and "missing keys: B_KEY" in ev
 
 
 def test_k8s_secret_not_ready_or_absent_fails_and_api_error_is_inconclusive():
-    spec = ck.k8s_secret_synced("app/api-env")
+    spec = ck.k8s_secret_synced("jdt/api-env")
     not_ready = _Sh({("kubectl",): (0, _es("False", "SecretSyncedError"), "")})
     assert ck.run(spec, sh=not_ready)[0] == ck.FAIL
     absent = _Sh({("kubectl",): (1, "", 'Error from server (NotFound): externalsecrets "x" not found')})
@@ -142,19 +142,19 @@ def test_flags_map_to_board_acceptance(monkeypatch):
     calls = []
     monkeypatch.setattr(cc, "_tasks_post", lambda path, body, *a: (
         calls.append(body), (201, {"task": {"repo": cc.TASKS_REPO, "issue_number": len(calls)}}))[1])
-    monkeypatch.setattr(cc, "_seat", lambda: "operator")
+    monkeypatch.setattr(cc, "_seat", lambda: "claudeus")
     monkeypatch.setattr(cc, "_bus_enabled", lambda ns: True)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "A")
     import tempfile, os
     monkeypatch.setenv("GAIUS_CONCORD_DB", os.path.join(tempfile.mkdtemp(), "c.db"))
     cc.cmd_concord(["task", "add", "a", "--accept-http", "https://example.com/", "--contains", "m",
                     "--status", "201"])
-    cc.cmd_concord(["task", "add", "b", "--accept-pr", "app-dev-oms/x#7", "--forge", "github",
+    cc.cmd_concord(["task", "add", "b", "--accept-pr", "jdt-dev-oms/x#7", "--forge", "github",
                     "--deployed-url", "https://example.com/", "--contains", "v7"])
     cc.cmd_concord(["task", "add", "c", "--accept-iam-binding", PROJECT, MEMBER, ROLE])
     acc = [c["acceptance"] for c in calls]
     assert acc[0] == {"kind": "http", "url": "https://example.com/", "status": 201, "contains": "m"}
-    assert acc[1] == {"kind": "pr_merged", "repo": "app-dev-oms/x", "pr": 7, "forge": "github",
+    assert acc[1] == {"kind": "pr_merged", "repo": "jdt-dev-oms/x", "pr": 7, "forge": "github",
                       "url": "https://example.com/", "contains": "v7"}
     assert acc[2]["kind"] == "predicate" and acc[2]["repo"] == cc.TASKS_REPO
     assert json.loads(acc[2]["predicate"][len(ck.PREDICATE_PREFIX):]) == ck.iam_binding(PROJECT, MEMBER, ROLE)
@@ -164,7 +164,7 @@ def test_flags_map_to_board_acceptance(monkeypatch):
     ["--contains", "x"],                                   # no kind to attach to
     ["--accept-human", "J", "--contains", "x"],
     ["--accept-http", "https://example.com/", "--key", "K"],
-    ["--accept-k8s-secret", "app/x", "--deployed-url", "https://example.com/"],
+    ["--accept-k8s-secret", "jdt/x", "--deployed-url", "https://example.com/"],
 ])
 def test_a_stray_modifier_is_an_error_never_dropped(tmp_path, argv, capsys):
     with pytest.raises(SystemExit) as e:
@@ -214,9 +214,9 @@ def test_done_without_a_typed_check_closes_as_before(tmp_path, monkeypatch):
 def test_accept_replaces_the_check_and_a_human_check_clears_it(tmp_path, monkeypatch):
     db = str(tmp_path / "c.db")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "A")
-    cc.cmd_concord(["--db", db, "task", "add", "t", "--accept-k8s-secret", "app/x", "--key", "A"])
+    cc.cmd_concord(["--db", db, "task", "add", "t", "--accept-k8s-secret", "jdt/x", "--key", "A"])
     lc = lambda: sqlite3.connect(db).execute("SELECT local_check FROM pool_tasks WHERE id=1").fetchone()[0]
-    assert json.loads(lc()) == ck.k8s_secret_synced("app/x", ["A"])
+    assert json.loads(lc()) == ck.k8s_secret_synced("jdt/x", ["A"])
     with pytest.raises(SystemExit):
         cc.cmd_concord(["--db", db, "task", "accept", "1", "--accept-human", "J"])
     assert lc() == ""

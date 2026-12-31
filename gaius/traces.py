@@ -19,6 +19,7 @@ def record_trace(event_id, audit, selected):
         rows = [{
             "id": item["entry"]["fact_id"],
             "evidence": evidence_summary(item["entry"]["fact"]),
+            **({"match": item["strength"]} if item.get("strength") else {}),
             **{k: item[k] for k in ("score", "tokens", "priority", "signals")},
         } for item in selected]
         report = json.dumps(dict(audit, selected=rows), allow_nan=False, separators=(",", ":"))
@@ -66,8 +67,11 @@ def _format_trace(result):
     c = result["corpus"]
     if not isinstance(c["counts"], dict) or not isinstance(c["selected"], list):
         raise ValueError("invalid trace collections")
+    from gaius.context_policy import trace_policy
+    context, limit = trace_policy(c)
     lines = [
         f"Event {result['prompt_event_id']}   {c['path']}   {c['policy']}   "
+        f"context={context} limit={limit} controls={c.get('control_count', 0)}   "
         f"{c.get('elapsed_ms', 0)} ms corpus time   {c['budget']} tokens available",
         "  ".join(f"{k}={v}" for k, v in sorted(c["counts"].items())),
     ]
@@ -81,7 +85,8 @@ def _format_trace(result):
             raise ValueError("invalid trace metric")
         lines.append(f"#{item['id']}   {item['score']:.4g} / {item['tokens']} = {item['priority']:.4g}   "
                      f"tfidf={s['tfidf']:.4g} bm25={s['bm25']:.4g} cosine={s['cosine']}   "
-                     f"{e['verification']} review={e['review']} conflict={e['conflict']}")
+                     f"{e['verification']} review={e['review']} conflict={e['conflict']}"
+                     + (f" match={item['match']}" if item.get("match") in ("partial", "strong") else ""))
     d = result["delivery"]
     if d:
         lines.append(f"Hook {d['harness']} {d['status']}   {d['elapsed_ms']} ms   clipped={d['clipped']}")

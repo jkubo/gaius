@@ -285,6 +285,8 @@ def _init_schema(conn):
             cache_read  INTEGER,   -- cache_read_input_tokens: prefix served from cache (~0.1x input rate)
             cache_creation INTEGER,-- cache_creation_input_tokens: prefix WRITTEN to cache (~1.25x)
             scanned_at  REAL,
+            harness     TEXT,      -- NULL = written by a Claude scan older than this column
+            window      INTEGER,   -- context window the harness reported, if it did
             PRIMARY KEY (session_id, turn_index)
         );
         CREATE TABLE IF NOT EXISTS degradation_events (
@@ -300,6 +302,7 @@ def _init_schema(conn):
             total       INTEGER,
             floor       INTEGER,
             scanned_at  REAL,
+            harness     TEXT,
             UNIQUE (session_id, event_type, turn_index, target)
         );
         CREATE INDEX IF NOT EXISTS idx_degr_session ON degradation_events(session_id);
@@ -316,6 +319,10 @@ def _init_schema(conn):
     for _migration in [
         "ALTER TABLE turn_fuel ADD COLUMN cache_read INTEGER",
         "ALTER TABLE turn_fuel ADD COLUMN cache_creation INTEGER",
+        # 2026-12-28: gaius_praetorium.harness_rows writes other harnesses' turns here.
+        "ALTER TABLE turn_fuel ADD COLUMN harness TEXT",
+        "ALTER TABLE turn_fuel ADD COLUMN window INTEGER",
+        "ALTER TABLE degradation_events ADD COLUMN harness TEXT",
     ]:
         try:
             conn.execute(_migration)
@@ -330,12 +337,13 @@ def store(conn, session_id, turns, events):
     for t in turns:
         conn.execute(
             """INSERT INTO turn_fuel (session_id, turn_index, ts, working, total, floor,
-                                      cache_read, cache_creation, scanned_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      cache_read, cache_creation, scanned_at, harness)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claude')
                ON CONFLICT(session_id, turn_index) DO UPDATE SET
                  ts=excluded.ts, working=excluded.working, total=excluded.total,
                  floor=excluded.floor, cache_read=excluded.cache_read,
-                 cache_creation=excluded.cache_creation, scanned_at=excluded.scanned_at""",
+                 cache_creation=excluded.cache_creation, scanned_at=excluded.scanned_at,
+                 harness=excluded.harness""",
             # .get() not [] — older callers (and the test fixtures) build turn dicts without
             # the cache keys; a missing key must write NULL, not raise inside the marathon lap.
             (session_id, t["turn_index"], t["ts"], t["working"], t["total"], t["floor"],
@@ -346,8 +354,8 @@ def store(conn, session_id, turns, events):
         cur = conn.execute(
             """INSERT OR IGNORE INTO degradation_events
                (session_id, ts, event_type, tool, target, detail, turn_index,
-                working, total, floor, scanned_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                working, total, floor, scanned_at, harness)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claude')""",
             (e["session_id"], e["ts"], e["event_type"], e["tool"], e["target"], e["detail"],
              e["turn_index"], e["working"], e["total"], e["floor"], now),
         )
@@ -357,6 +365,12 @@ def store(conn, session_id, turns, events):
 
 
 # ── Analysis (the falsifiable red-threshold report) ─────────────────────────────
+# The bands and cache rates below were set on Claude. The only writer that leaves `harness`
+# empty is a Claude scan by another version of gaius, so in these two tables empty means Claude.
+# `gaius degradation names` fills it in after the scan; until then this keeps the numbers whole.
+CLAUDE_ONLY = "coalesce(harness, 'claude') = 'claude'"
+
+
 def _percentile(sorted_vals, p):
     if not sorted_vals:
         return 0
@@ -398,7 +412,7 @@ def cache_stats(conn, min_turns: int = CACHE_MIN_TURNS, window_days=None):
     fine for a human reading `report` ("what has my cache done overall"), and it is the WRONG
     input for an alert or a trend panel. Export windows it (see CACHE_EXPORT_WINDOWS).
     """
-    where, params = "cache_read IS NOT NULL", []
+    where, params = f"cache_read IS NOT NULL AND {CLAUDE_ONLY}", []
     if window_days is not None:
         where += " AND ts >= ?"
         params.append(time.time() - window_days * 86400)
@@ -521,14 +535,16 @@ def report(conn):
     compact_boundary is split off onto its own total-fill axis (trigger + preTokens);
     the rate curve is over IN_SESSION_EVENTS stamped at their real working fuel.
     """
-    turns = [r["working"] for r in conn.execute("SELECT working FROM turn_fuel")]
+    turns = [r["working"] for r in conn.execute(
+        f"SELECT working FROM turn_fuel WHERE {CLAUDE_ONLY}")]
     band_names = [b[1] for b in BANDS]
     turns_by_band = {b: 0 for b in band_names}
     for w in turns:
         turns_by_band[band_for(w)] += 1
 
     evs = conn.execute(
-        "SELECT event_type, working FROM degradation_events WHERE event_type != 'compact_boundary'"
+        "SELECT event_type, working FROM degradation_events "
+        f"WHERE event_type != 'compact_boundary' AND {CLAUDE_ONLY}"
     ).fetchall()
     evs_by_band = {b: 0 for b in band_names}
     by_type, ev_workings = {}, []
@@ -538,7 +554,8 @@ def report(conn):
         by_type.setdefault(r["event_type"], []).append(r["working"])
 
     comp = conn.execute(
-        "SELECT tool AS trigger, total FROM degradation_events WHERE event_type = 'compact_boundary'"
+        "SELECT tool AS trigger, total FROM degradation_events "
+        f"WHERE event_type = 'compact_boundary' AND {CLAUDE_ONLY}"
     ).fetchall()
     comp_trig, comp_pre = {}, []
     for r in comp:
@@ -569,6 +586,7 @@ def cmd_degradation(args):
       gaius degradation scan [--transcript F | --session SID | --all]
                              [--project DIR] [--since-days N]
       gaius degradation report
+      gaius degradation names     name the rows a gaius of another version wrote
     """
     p = argparse.ArgumentParser(prog="gaius degradation")
     sub = p.add_subparsers(dest="sub", required=True)
@@ -581,6 +599,7 @@ def cmd_degradation(args):
     ps.add_argument("--since-days", type=float, default=30.0, help="mtime cutoff for --all")
     ps.add_argument("--dry-run", action="store_true", help="detect + count; write nothing")
     sub.add_parser("report", help="per-band event RATE (the falsifiable red-threshold check)")
+    sub.add_parser("names", help="say whose the rows of the last 2 days are, where a scan did not")
     pe = sub.add_parser("export", help="allowlisted prompt-cache aggregates as JSON (for S3 → Mimir)")
     pe.add_argument("--otlp", action="store_true",
                     help="emit a windowed OTLP/JSON metrics payload instead of flat aggregates")
@@ -593,6 +612,12 @@ def cmd_degradation(args):
             print("{}")  # sentinel the nightly hook tests for; do NOT emit a zeroed payload
             return 1
         print(json.dumps(payload, separators=(",", ":")))
+        return 0
+
+    if ns.sub == "names":
+        from gaius.harness_names import name_scan
+        named = name_scan(_get_conn(), time.time() - 2 * 86400)
+        print("harness names: " + ", ".join(f"{table} {n:,}" for table, n in named.items()))
         return 0
 
     if ns.sub == "report":

@@ -26,7 +26,7 @@ from gaius.scoring import (
 # ── the detector ─────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("text", [
-    "[UNVERIFIED: inferred from manifest absence — Reviewer J to validate]",
+    "[UNVERIFIED: inferred from manifest absence — Princeps J to validate]",
     "the node is drained [unverified: no live probe]",
     "It might be the MTU and the flannel backend probably regressed",
 ])
@@ -194,14 +194,14 @@ def test_columns_exist_after_migration(db):
 def test_upsert_autodetects_inference(db):
     gfacts.upsert_fact(db, "networking", "k-inf",
                        "It might be MTU and it could be the flannel backend",
-                       "operator", "s1", "test")
+                       "claudeus", "s1", "test")
     db.commit()
     assert _row(db, "k-inf")["is_inference"] == 1
 
 
 def test_upsert_autodetects_observation(db):
     gfacts.upsert_fact(db, "networking", "k-obs", "kubectl get nodes: 20/20 Ready",
-                       "operator", "s1", "test")
+                       "claudeus", "s1", "test")
     db.commit()
     assert _row(db, "k-obs")["is_inference"] == 0
 
@@ -209,7 +209,7 @@ def test_upsert_autodetects_observation(db):
 def test_explicit_kwarg_overrides_detector(db):
     """A derive pass knows what it built; its word beats the prose heuristic."""
     gfacts.upsert_fact(db, "networking", "k-forced", "kubectl get nodes: 20/20 Ready",
-                       "operator", "s1", "test", is_inference=1, parent_count=4)
+                       "claudeus", "s1", "test", is_inference=1, parent_count=4)
     db.commit()
     r = _row(db, "k-forced")
     assert r["is_inference"] == 1
@@ -224,7 +224,7 @@ def test_inference_does_not_park_for_review(db):
     # test is actually asserting.
     gfacts.upsert_fact(db, "gitops", "k-hotl",
                        "[UNVERIFIED: derived from the manifest] Traefik runs 3 replicas",
-                       "operator", "s1", "test")
+                       "claudeus", "s1", "test")
     db.commit()
     r = _row(db, "k-hotl")
     assert r["is_inference"] == 1
@@ -233,7 +233,7 @@ def test_inference_does_not_park_for_review(db):
 
 def test_parent_count_defaults_zero_and_floors(db):
     gfacts.upsert_fact(db, "gitops", "k-neg", "maybe it broke, it could be the sync",
-                       "operator", "s1", "test", parent_count=-3)
+                       "claudeus", "s1", "test", parent_count=-3)
     db.commit()
     assert _row(db, "k-neg")["parent_count"] == 0
 

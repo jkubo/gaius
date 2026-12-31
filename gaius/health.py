@@ -12,9 +12,8 @@ import sqlite3
 import time
 
 from gaius import doctor
+from gaius.harness_names import HARNESSES as _HARNESSES
 
-
-_HARNESSES = ("claude", "codex", "grok")
 _EVENTS = ("SessionStart", "UserPromptSubmit")
 _SKIPS = {"short", "command", "slash", "dedup", "resume", "disabled"}
 _ERRORS = {"unavailable", "missing_session", "error"}
@@ -56,12 +55,16 @@ def _worker():
 
 def _traces(db, begin, end, stages):
     """Bound the scan to the same seven days and 1,000 records as record_trace."""
+    from gaius.context_policy import FILTERS, LIMITS, trace_policy
+
     rows = db.execute("""
         SELECT prompt_event_id, ts, CASE WHEN length(report)<=65536 THEN report END
           FROM retrieval_traces WHERE ts > ? AND ts <= ? ORDER BY ts DESC LIMIT 1000
     """, (max(begin, end - 7 * 86400), end))
     times, by_event = [], {}
     counts = Counter()
+    policies = {name: dict(completed=0, empty=0, selected=0, excluded=dict.fromkeys(FILTERS, 0))
+                for name in LIMITS}
     for ident, ts, raw in rows:
         try:
             report = json.loads(raw)
@@ -71,6 +74,7 @@ def _traces(db, begin, end, stages):
                     or not isinstance(selected, list) or len(selected) > 8
                     or any(not isinstance(item, dict) for item in selected)):
                 raise ValueError
+            policy, _ = trace_policy(report)
         except (ValueError, TypeError, KeyError, RecursionError):
             counts["invalid"] += 1
             continue
@@ -87,6 +91,16 @@ def _traces(db, begin, end, stages):
             continue
         counts["empty"] += not selected
         counts["selected"] += len(selected)
+        group = policies[policy]
+        group["completed"] += 1
+        group["empty"] += not selected
+        group["selected"] += len(selected)
+        reasons = report.get("counts")
+        if isinstance(reasons, dict):
+            for key in FILTERS:
+                value = reasons.get(key)
+                if type(value) is int and 0 <= value <= 10**9:
+                    group["excluded"][key] += value
         counts["semantic_unavailable"] += report.get("semantic") == "unavailable"
         counts["semantic_requested"] += report.get("semantic") in ("available", "unavailable")
         for item in selected:
@@ -117,7 +131,8 @@ def _traces(db, begin, end, stages):
         "warm", "direct", "unavailable", "disabled", "invalid", "empty", "fallbacks", "selected",
         "unverified", "failed", "conflicted", "at_risk", "multiple_sessions", "multiple_agents",
         "multiple_model_families", "semantic_requested", "semantic_unavailable")}
-    metrics.update(traces=len(times), first_ts=min(times, default=None), last_ts=max(times, default=None),
+    metrics.update(context_policies=policies,
+                   traces=len(times), first_ts=min(times, default=None), last_ts=max(times, default=None),
                    eligible=completed + counts["unavailable"], completed=completed,
                    empty_rate=_rate(counts["empty"], completed), worker_attempts=attempts,
                    unavailable_rate=_rate(counts["unavailable"], completed + counts["unavailable"]),
@@ -151,6 +166,7 @@ def _delivery(db, begin, end, by_event, stages):
                prompt_event_id FROM hook_deliveries WHERE started_at > ? AND started_at <= ?
     """, (begin, end))
     for harness, event, status, start, finish, elapsed, inline, clip, ident in rows:
+        status = doctor.reported_status(status)
         key = (harness if harness in _HARNESSES else "other", event if event in _EVENTS else "other")
         c = grouped[key]
         c["attempts"] += 1
@@ -166,12 +182,14 @@ def _delivery(db, begin, end, by_event, stages):
             c["errors"] += 1
         elif status in ("ok", "timeout", "no_match", "empty"):
             c[status] += 1
+        elif status == "delivered":
+            pass
         else:
             c["unknown"] += 1
             continue
         c["eligible"] += 1
         c["clipped"] += clip == 1
-        c["emitted_inline"] += status == "ok" and _number(inline) and inline > 0 and _number(finish)
+        c["emitted_inline"] += status in ("ok", "delivered") and _number(inline) and inline > 0 and _number(finish)
         c["linked"] += type(ident) is int and ident > 0
         c["trace_linked"] += ident in by_event
         if not _number(elapsed, 86400000):
@@ -179,7 +197,7 @@ def _delivery(db, begin, end, by_event, stages):
         timed[key].append(elapsed)
         # Only compare stages measured on the same, completed prompt. Include a
         # child at most once, even if legacy parent linkage has duplicates.
-        if event != "UserPromptSubmit" or status not in ("ok", "no_match"):
+        if event != "UserPromptSubmit" or status not in ("ok", "delivered", "no_match"):
             continue
         parts = by_event.get(ident)
         if not parts or sum(parts.values()) > elapsed + 1:

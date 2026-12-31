@@ -155,3 +155,10 @@ def test_console_entry_uses_its_own_cli_and_links_child_events(tmp_path):
     assert not run("UserPromptSubmit", prompt="unrelated query without local matches")
     row = delivery(tmp_path)
     assert row["harness"] == "claude" and row["status"] == "no_match" and row["prompt_event_id"]
+    assert not run("UserPromptSubmit", "--codex", prompt="another unrelated query")
+    env["GAIUS_CONTEXT_POLICY"] = "adaptive"
+    assert not run("UserPromptSubmit", prompt="adaptive claude")
+    assert not run("UserPromptSubmit", "--codex", prompt="adaptive codex")
+    with closing(sqlite3.connect(env["GAIUS_TELEMETRY_DB"])) as db:
+        reports = db.execute("SELECT report FROM retrieval_traces ORDER BY prompt_event_id")
+        assert [json.loads(r)["context_policy"] for r, in reports] == ["classic"] * 3 + ["claude", "codex"]

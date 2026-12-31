@@ -158,10 +158,11 @@ class TestDefaultPrincipal:
         assert _DEFAULT_PRINCIPAL == "operator"
 
     def test_peer_agents_are_self_principals(self):
-        """Gap 48: Grok/Codex self-principals; no other hardcoded mappings."""
-        assert _DEFAULT_PRINCIPAL_BY_AGENT == {"grok": "grok", "codex": "codex"}
+        """Gap 48: Grok/Codex/OpenCode/agy self-principals; no other hardcoded mappings."""
+        assert _DEFAULT_PRINCIPAL_BY_AGENT == {"grok": "grok", "codex": "codex", "opencode": "opencode", "agy": "agy"}
         assert agent_to_principal("grok") == "grok"
         assert agent_to_principal("codex") == "codex"
+        assert agent_to_principal("agy") == "agy"
 
     def test_unknown_agent_falls_back(self):
         result = agent_to_principal("totally-unknown-xyz-999")
@@ -914,11 +915,13 @@ class TestDriftLive:
         # a flaky/failed probe must NEVER fail the run or alert
         assert code == 0 and "uncheckable" in capsys.readouterr().out.lower()
 
-    def test_missing_anchor_is_uncheckable(self, tmp_path, monkeypatch, capsys):
+    def test_missing_anchor_is_an_orphan_and_fails(self, tmp_path, monkeypatch, capsys):
+        """2026-12-22: all five registered claims had lost their anchors and every nightly
+        still read "0 STALE", so a check that checked nothing looked like a clean one."""
         code = self._run(tmp_path, monkeypatch, "- nothing relevant\n",
             {"id": "n", "file": "MEMORY.md",
              "pattern": r"Cluster: (\d+) nodes", "probe": "echo 18", "compare": "eq"})
-        assert code == 0 and "uncheckable" in capsys.readouterr().out.lower()
+        assert code == 1 and "ORPHAN" in capsys.readouterr().out
 
     def test_contains_comparator_matches_substring(self, tmp_path, monkeypatch, capsys):
         code = self._run(tmp_path, monkeypatch, "- Traefik on **r1-web-gpu-02** not gpu-01\n",
@@ -926,6 +929,60 @@ class TestDriftLive:
              "pattern": r"Traefik on \*\*(r1-web-gpu-\d+)\*\*",
              "probe": "echo k8s-r1-web-gpu-02", "compare": "contains"})
         assert code == 0 and "OK" in capsys.readouterr().out
+
+
+class TestDriftDeadCheck:
+    """`gaius drift`: a check_in pattern that matches nothing is reported to the council, not only
+    printed, and does not block a commit. The K3s lookup in CLAUDE.md was dead for months."""
+
+    @pytest.mark.parametrize("doc, posted", [("K3s v1.2.3", 0), ("no version here", 1)])
+    def test_dead_check_is_posted_and_exits_zero(self, tmp_path, monkeypatch, capsys, doc, posted):
+        import urllib.request
+        import yaml as _y
+        from gaius import _core
+        (tmp_path / "vars.yml").write_text("k3s_version: v1.2.3\n")
+        (tmp_path / "DOC.md").write_text(doc + "\n")
+        reg = tmp_path / "facts.yaml"
+        reg.write_text(_y.safe_dump({"facts": [{
+            "key": "k3s_version", "canonical": {"file": str(tmp_path / "vars.yml"),
+                                                "pattern": r"k3s_version:\s+(\S+)"},
+            "check_in": [{"file": str(tmp_path / "DOC.md"), "pattern": r"K3s\s+(v[\d.]+)"}]}]}))
+        sent = []
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: sent.append(req.data.decode()))
+        monkeypatch.setattr(_core, "_gaius_cfg", {"council": {"base_url": "http://x", "api_key": "k"}})
+        with pytest.raises(SystemExit) as exc:
+            _core.cmd_drift(["--registry", str(reg), "--post-council"])
+        assert exc.value.code == 0 and len(sent) == posted
+        assert not posted or "no longer found in" in sent[0]
+
+
+class TestDriftReadsTheCommittingWorktree:
+    """The stale line sits in the shared checkout; a worktree corrects it. Judged from the worktree
+    the fix must pass, and judged from the shared checkout the drift must still be reported."""
+
+    @pytest.mark.parametrize("where, code", [("wt", 0), ("shared", 1), (".", 1)])
+    def test_worktree_copy_is_judged(self, tmp_path, monkeypatch, capsys, where, code):
+        import subprocess
+        import yaml as _y
+        from gaius import _core
+        shared, wt = tmp_path / "shared", tmp_path / "wt"
+        shared.mkdir()
+
+        def git(*a):
+            subprocess.run(["git", "-C", str(shared), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                           check=True, capture_output=True)
+        (shared / "vars.yml").write_text("v: 2\n")
+        (shared / "DOC.md").write_text("version 1\n")
+        git("init", "-q"), git("add", "."), git("commit", "-qm", "x"), git("worktree", "add", "-q", str(wt))
+        (wt / "DOC.md").write_text("version 2\n")
+        reg = tmp_path / "facts.yaml"
+        reg.write_text(_y.safe_dump({"facts": [{
+            "key": "v", "canonical": {"file": str(shared / "vars.yml"), "pattern": r"v: (\d)"},
+            "check_in": [{"file": str(shared / "DOC.md"), "pattern": r"version (\d)"}]}]}))
+        monkeypatch.chdir(tmp_path / where)
+        with pytest.raises(SystemExit) as exc:
+            _core.cmd_drift(["--registry", str(reg)])
+        assert exc.value.code == code, capsys.readouterr().out
 
 
 class TestSaveStagedPathTraversal:

@@ -1,6 +1,6 @@
 """gaius.scrub: drop-whole credential scrub for session-transcript egress.
 
-Policy for clearing private reasoning from local transcripts
+Policy: specs/cot-retention-scrub-policy.md, D1 and Q1(a), signed by Princeps J
 2026-10-06. A JSONL record that carries credential material is replaced WHOLE by
 a tombstone record. So is a record that does not parse: what it holds cannot be
 checked as a record, and a cut-off record can carry the reasoning that led up to

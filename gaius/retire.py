@@ -4,8 +4,8 @@ Owns uncompacted-session mining (MINE_* thresholds, _mine_session), cmd_retire
 + extra-sessions scan, cmd_s3_retire, the index pipeline (cmd_index,
 process_session, write_*_deltas, archive_session — every write path here MUST
 call _core._guard_write_path before opening, see the module invariant in
-_core), cmd_harvest (Gemini), and the event-based peer retires
-(pentagi/ollama/grok/codex).
+_core), cmd_harvest (Gemini CLI), and the event-based peer retires
+(pentagi, ollama, grok, codex, opencode, agy).
 
 Facade convention (see ARCHITECTURE.md): runtime-rebindable / test-patched hub
 state (PROJECT_DIR, STAGING_DIR, EXTRA_SESSIONS_DIR, DB_PATH, CORPUS_DIR,
@@ -36,8 +36,11 @@ from gaius._core import (
 from gaius.parsers import (
     detect_format, parse_claude_events, parse_gemini_events,
     parse_ollama_events, parse_pentagi_flow_from_jsonl,
-    parse_grok_events, parse_codex_events,
-    _discover_grok_sessions, _discover_codex_sessions,
+    parse_grok_events, parse_codex_events, parse_opencode_events, parse_agy_events, fork_of,
+    _discover_grok_sessions, _discover_codex_sessions, _discover_opencode_sessions,
+    _discover_agy_sessions, _excluded_models,
+    _excluded_dirs, _is_excluded, opencode_left_out, opencode_servers,
+    check_retire_settings, RetireSettingsError, AgyIndexError,
 )
 from gaius.embed import _embed_text
 from gaius.extract import (
@@ -367,9 +370,11 @@ def cmd_retire(args):
       pentagi: parse ~/.pentagi/sessions/ JSONL
       grok: parse ~/.grok/sessions/<cwd>/<uuid>/chat_history.jsonl
       codex: parse ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+      opencode: parse ~/.local/share/opencode/opencode.db
+      agy: parse ~/.gemini/antigravity-cli
 
-    Plain `retire` (no --format) also auto-sweeps local Grok + Codex sessions
-    when those CLIs are installed — they are peers of Claude Code.
+    Plain `retire` (no --format) also auto-sweeps local Grok, Codex, OpenCode
+    and agy sessions when installed.
     """
     # --all: run all retire paths in sequence
     clean_args = list(args)
@@ -479,6 +484,12 @@ def cmd_retire(args):
             return
         elif fmt_flag == "codex":
             cmd_codex_retire(clean_args)
+            return
+        elif fmt_flag == "opencode":
+            cmd_opencode_retire(clean_args)
+            return
+        elif fmt_flag == "agy":
+            cmd_agy_retire(clean_args)
             return
         else:
             print(f"Unknown format: {fmt_flag}. Supported: {', '.join(sorted(_core.SUPPORTED_FORMATS))}", file=sys.stderr)
@@ -622,18 +633,36 @@ def cmd_retire(args):
                 parts.append(f"{extra_mined} sessions mined")
             print(f"\nExtra:     {', '.join(parts)} from {_core.EXTRA_SESSIONS_DIR}")
 
-    # Peer coding-agent sessions (Grok, Codex) — first-class local sessions,
+    # Peer coding-agent sessions (Grok, Codex, OpenCode, agy) — first-class local sessions,
     # swept on every retire like Claude. Deduped by session UUID, so re-scans
     # are cheap. Silently skipped for users without these CLIs installed.
+    # Grok, OpenCode and agy are read only with clear settings. The others go on, and the run ends
+    # with an error, so that the nightly reports it. What waits is read by a later run.
+    _agy = _agy_dir()
+    _agy_installed = (_agy / "brain").exists() or (_agy / "conversation_summaries.db").exists()
+    _waiting = _held_back(opencode=OPENCODE_DB.exists(), agy=_agy_installed)
+    _failed = bool(_waiting)
     for _pname, _pdir, _pparser, _pdiscover, _psub in (
         ("Grok",  Path.home() / ".grok"  / "sessions", parse_grok_events,  _discover_grok_sessions,  "grok-facts"),
         ("Codex", Path.home() / ".codex" / "sessions", parse_codex_events, _discover_codex_sessions, "codex-facts"),
+        ("OpenCode", OPENCODE_DB, parse_opencode_events, _discover_opencode_sessions, "opencode-facts"),
+        ("agy", _agy, parse_agy_events, _discover_agy_sessions, "agy-facts"),
     ):
-        if _pdir.exists():
-            _pcount = _retire_event_sessions(_pdir, _pparser, _psub, _pname.lower(),
-                                             conn, discover_fn=_pdiscover)
+        _present = _agy_installed if _pname == "agy" else _pdir.exists()
+        if _present and _pname not in _waiting:
+            try:
+                _pcount = _retire_event_sessions(_pdir, _pparser, _psub, _pname.lower(),
+                                                 conn, discover_fn=_pdiscover,
+                                                 reread=_pname in ("OpenCode", "agy"),
+                                                 follow=_pname not in ("OpenCode", "agy"))
+            except AgyIndexError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                _failed = True
+                continue
             if _pcount:
                 print(f"{_pname + ':':<10} {_pcount} events staged from {_pdir}")
+    if _failed:
+        sys.exit(1)
 
 
 def _scan_extra_sessions(conn: sqlite3.Connection, staged: dict) -> tuple[int, int, int]:
@@ -1429,11 +1458,104 @@ def cmd_harvest(args):
         print(f"\nNext:  gaius next   (topic-grouped review → promote staged facts to facts.db)")
 
 
+OPENCODE_DB = Path(os.environ.get("GAIUS_OPENCODE_DB")
+                   or Path.home() / ".local" / "share" / "opencode" / "opencode.db")
+
+
+def _agy_dir() -> Path:
+    return Path(os.environ.get("GAIUS_AGY_DIR") or Path.home() / ".gemini" / "antigravity-cli")
+
+
 # ── Event-based session retire (shared by pentagi/ollama) ─────────────────────
+
+def _read_stamp(path: Path) -> tuple[str, float]:
+    """Size and time of a session's file, to see whether it changed, and the time alone."""
+    st = (path / "chat_history.jsonl" if path.is_dir() else path).stat()
+    return f"{st.st_size}:{st.st_mtime_ns}", st.st_mtime
+
+
+def _remember_read(conn: sqlite3.Connection, session_id: str, stamp: str, events, seen=()):
+    """Keep what a session's file looked like when it was read, and every answer known by then."""
+    answers = sorted({content_hash(ev["description"]) for ev in events} | set(seen))
+    conn.execute("UPDATE sessions SET read_stamp = ?, read_answers = ? WHERE uuid = ?",
+                 (stamp, json.dumps(answers), session_id))
+    conn.commit()
+
+
+def _register_read(conn: sqlite3.Connection, session_id: str, agent: str, path: Path, stamp: str, events, seen):
+    """The row of a session and the note about its file, both or neither: a row without the note
+    looks like a session from before the upgrade, and what it gains until the next run is passed over."""
+    with conn:
+        register_session(conn, session_id, "local", agent, "cluster",
+                         path.stat().st_size if path.exists() else 0, commit=False)
+        _remember_read(conn, session_id, stamp, events, seen)
+
+
+def _staged(staged_file: Path) -> list[dict]:
+    """What the staging file of a session holds. A run that was killed can leave half a line, and a
+    broken byte costs its line, not every run from now on."""
+    events = []
+    for line in staged_file.read_text(errors="replace").splitlines() if staged_file.exists() else ():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            if line:
+                print(f"  warning: a broken line in {staged_file}, skipped", file=sys.stderr)
+    return events
+
+
+def _staged_answers(staged_file: Path) -> set:
+    """The hashes of the answers of a session that were stored, by its staging file."""
+    return {content_hash(ev["description"]) for ev in _staged(staged_file)}
+
+
+def _answers_of(conn: sqlite3.Connection, agent: str, session: str, paths, parser_fn, staged_dir: Path,
+                asked=frozenset()) -> set | None:
+    """The hashes of every answer of a session and of those it was forked from; None when that is
+    not known, because a file is gone and gaius has no note of what was in it."""
+    files = [p for p in paths if p.stem == session or p.stem.endswith(f"-{session}")]
+    notes = conn.execute("SELECT uuid, read_answers FROM sessions WHERE agent = ? "
+                         "AND (uuid = ? OR uuid LIKE '%-' || ?)", (agent, session, session)).fetchall()
+    if not files and not any(read for _, read in notes):
+        return None
+    known = set()
+    for uuid, read in notes:
+        known |= set(json.loads(read or "[]")) | _staged_answers(staged_dir / f"{uuid}.jsonl")
+    for path in files:
+        known |= {content_hash(ev["description"]) for ev in parser_fn(path)}
+        parent = fork_of(path)[0]
+        if parent and parent not in asked | {session}:
+            older = _answers_of(conn, agent, parent, paths, parser_fn, staged_dir, asked | {session})
+            if older is None:
+                return None
+            known |= older
+    return known
+
+
+def _held_back(opencode: bool = True, agy: bool = False) -> tuple:
+    """The harnesses that must not be read with these `retire` settings. Says why on stderr.
+    Only OpenCode or agy waits when nothing but its own list is missing."""
+    try:
+        check_retire_settings(opencode=False, agy=False)
+    except RetireSettingsError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return ("Grok", "OpenCode", "agy")
+    waiting = []
+    for name, check_kw in (("OpenCode", {"opencode": True, "agy": False}),
+                           ("agy", {"opencode": False, "agy": True})):
+        if (name == "OpenCode" and opencode) or (name == "agy" and agy):
+            try:
+                check_retire_settings(**check_kw)
+            except RetireSettingsError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                waiting.append(name)
+    return tuple(waiting)
+
 
 def _retire_event_sessions(sessions_dir: Path, parser_fn, staging_subdir: str,
                            agent: str, conn: sqlite3.Connection,
-                           dry_run: bool = False, discover_fn=None) -> int:
+                           dry_run: bool = False, discover_fn=None, reread: bool = False,
+                           follow: bool = False) -> int:
     """Scan a directory of session files, parse events, domain-tag, stage.
 
     By default sessions are flat ``*.jsonl`` files. Pass ``discover_fn`` to
@@ -1441,16 +1563,36 @@ def _retire_event_sessions(sessions_dir: Path, parser_fn, staging_subdir: str,
     rollouts) — it receives ``sessions_dir`` and yields Path objects (files or
     directories) understood by ``parser_fn``.
 
+    A session is read once. With ``reread`` it is read on every run, for a harness whose
+    sessions live for weeks, and only answers that were never stored are added: what a
+    reviewer took out stays out. Only there can `retire.exclude_models` hold answers back,
+    because they must still be found when the setting changes. There too, `discover_fn` gets the
+    set of sessions left out earlier and adds to it, and the set is kept in `left_out_sessions`.
+
+    With ``follow`` (Codex, Grok) a session is read again when its file changed, and only answers
+    that came since the last read are added. A session read before this existed starts now: what
+    it gained in between is passed over. `sessions.read_answers` has a hash of every answer read
+    so far: by its text, because the prompt before it can change when a session is compacted.
+    A fork can start with old answers of its parent. They are not new, so they are passed over;
+    when nobody knows any more what the parent said, that is every answer of the first read.
+
     Returns count of new events staged.
     """
     if not sessions_dir.exists():
         print(f"  No sessions directory: {sessions_dir}")
         return 0
 
-    session_paths = (
-        sorted(discover_fn(sessions_dir)) if discover_fn
-        else sorted(sessions_dir.glob("*.jsonl"))
-    )
+    if discover_fn and reread:
+        before = {r[0] for r in conn.execute("SELECT uuid FROM left_out_sessions WHERE agent = ?", (agent,))}
+        left_out = set(before)
+        session_paths = sorted(discover_fn(sessions_dir, left_out))
+        if not dry_run:
+            now = datetime.now(timezone.utc).isoformat()
+            conn.executemany("INSERT OR IGNORE INTO left_out_sessions VALUES (?, ?, ?)",
+                             [(sid, agent, now) for sid in left_out - before])
+            conn.commit()
+    else:
+        session_paths = sorted(discover_fn(sessions_dir) if discover_fn else sessions_dir.glob("*.jsonl"))
     if not session_paths:
         print(f"  No sessions found in {sessions_dir}")
         return 0
@@ -1458,18 +1600,77 @@ def _retire_event_sessions(sessions_dir: Path, parser_fn, staging_subdir: str,
     staged_dir = _core.STAGING_DIR / staging_subdir
     staged_dir.mkdir(parents=True, exist_ok=True)
     total_events = 0
+    held_back = dict.fromkeys(_excluded_models() if reread else (), 0)
+    passed_over = of_unknown = 0
+    starts_now = set()      # sessions read before the upgrade; a copy of such a folder starts now too
+
+    def read(path):
+        """The answers in a file, or None: then nothing is noted, and the next run tries again."""
+        try:
+            return parser_fn(path)
+        except Exception as e:
+            print(f"  warning: failed to read {path}: {e}", file=sys.stderr)
 
     for path in session_paths:
         session_id = path.stem
         # Check if already processed
         existing = conn.execute(
-            "SELECT uuid FROM sessions WHERE uuid = ?", (session_id,)
+            "SELECT read_stamp, read_answers, processed_at FROM sessions WHERE uuid = ?", (session_id,)
         ).fetchone()
-        if existing:
+        if existing and not (reread or follow):
             continue
 
-        events = parser_fn(path)
+        out_path = staged_dir / f"{session_id}.jsonl"
+        stamp, seen, parent = None, set(), None
+        if follow:
+            try:
+                stamp, changed = _read_stamp(path)      # before the read: a later line is found next time
+            except OSError as e:
+                print(f"  warning: {path.name}: {e}", file=sys.stderr)
+                continue
+            if existing and existing[0] == stamp:
+                continue
+            if existing:
+                seen = set(json.loads(existing[1] or "[]"))
+                if existing[0] is None:
+                    starts_now.add(session_id)
+        if session_id in starts_now:
+            events = []
+            grown = changed > datetime.fromisoformat(existing[2]).timestamp()
+            if grown or not out_path.exists():      # else the staging file has every answer
+                events = read(path)
+                if events is None:
+                    continue
+            passed_over += grown
+            if not dry_run:
+                _remember_read(conn, session_id, stamp, events, seen | _staged_answers(out_path))
+            continue
+        events = every = read(path)
+        if events is None:
+            continue
+        if follow and not existing:
+            try:
+                parent, copied = fork_of(path)
+                if copied:
+                    seen = _answers_of(conn, agent, parent, session_paths, parser_fn, staged_dir)
+            except Exception as e:
+                print(f"  warning: failed to read the parent of {path}: {e}", file=sys.stderr)
+                continue
+            if seen is None:
+                seen = {content_hash(ev["description"]) for ev in events}
+                of_unknown += len(seen)
+        if existing and events:
+            known = {row[0] for row in conn.execute("SELECT fact_key FROM facts")}
+            known |= {ev["fact_key"] for ev in _staged(out_path)}
+            events = [ev for ev in events if ev["fact_key"] not in known]
+        events = [ev for ev in events if content_hash(ev["description"]) not in seen]
+        for ev in events:
+            if ev.get("model_version") in held_back:
+                held_back[ev["model_version"]] += 1
+        events = [ev for ev in events if ev.get("model_version") not in held_back]
         if not events:
+            if follow and (existing or parent) and not dry_run:
+                _register_read(conn, session_id, agent, path, stamp, every, seen)
             continue
 
         # Domain-tag
@@ -1486,19 +1687,13 @@ def _retire_event_sessions(sessions_dir: Path, parser_fn, staging_subdir: str,
             total_events += len(events)
             continue
 
-        # Write staged JSONL
-        out_path = staged_dir / f"{session_id}.jsonl"
-        with open(out_path, "w") as f:
-            for ev in events:
-                f.write(json.dumps(ev) + "\n")
-
         # Promote to the corpus: peer parity with the Claude retire path,
         # which auto-promotes via _promote_mined_to_facts. Without this, peer
         # (Grok/Codex) events stage but never reach facts.db (search/injection).
         # Run BEFORE register_session: upsert_fact is idempotent on fact_key, so
         # a crash mid-loop just re-promotes next run; the session is marked
         # processed only once promotion has run.
-        promoted = 0
+        stored = []
         for ev in events:
             try:
                 upsert_fact(
@@ -1508,17 +1703,36 @@ def _retire_event_sessions(sessions_dir: Path, parser_fn, staging_subdir: str,
                     provenance=ev.get("provenance", "inference"),
                     model_family=ev.get("model_family", agent),
                     model_version=ev.get("model_version", ""),
-                    outcome=ev.get("outcome"), source=agent,
+                    outcome=ev.get("outcome"), source=agent, said_at=ev.get("said_at"),
                 )
-                promoted += 1
+                stored.append(ev)
             except Exception as e:
                 print(f"  warn: promote {ev.get('fact_key', '?')}: {e}", file=sys.stderr)
 
-        register_session(conn, session_id, "local", agent,
-                         "cluster", path.stat().st_size)
-        total_events += len(events)
-        print(f"  Staged {len(events)} events ({promoted} promoted) from {path.name}")
+        # Write staged JSONL, after the promotion and only what was promoted: a key in this file
+        # counts as stored, so it must not be there without its fact.
+        half = existing and out_path.exists() and out_path.read_bytes()[-1:] not in (b"", b"\n")
+        with open(out_path, "a" if existing else "w") as f:
+            if half:
+                f.write("\n")
+            for ev in stored:
+                f.write(json.dumps(ev) + "\n")
 
+        if len(stored) == len(events):      # else the session is read again, for the ones that failed
+            if follow:
+                _register_read(conn, session_id, agent, path, stamp, every, seen)
+            else:
+                register_session(conn, session_id, "local", agent,
+                                 "cluster", path.stat().st_size if path.exists() else 0)
+        total_events += len(stored)
+        print(f"  Staged {len(stored)} of {len(events)} events from {path.name}")
+
+    if passed_over:
+        print(f"  Followed from now on: {passed_over} sessions that grew after they were read")
+    if of_unknown:
+        print(f"  Passed over: {of_unknown} answers of forks whose parent is gone; what they say from now on is read")
+    if held_back:       # a name with 0 may be misspelled
+        print("  Left out by model: " + ", ".join(f"{name} {n}" for name, n in held_back.items()))
     return total_events
 
 
@@ -1680,13 +1894,15 @@ def cmd_grok_retire(args):
     parser.add_argument("--dry-run", action="store_true")
     parsed = parser.parse_args(args)
 
+    if _held_back(opencode=False):
+        sys.exit(1)
     sessions_dir = Path(parsed.sessions_dir)
     conn = init_db()
 
     print(f"[grok] Parsing sessions in {sessions_dir}...")
     count = _retire_event_sessions(
         sessions_dir, parse_grok_events, "grok-facts", "grok", conn,
-        dry_run=parsed.dry_run, discover_fn=_discover_grok_sessions,
+        dry_run=parsed.dry_run, discover_fn=_discover_grok_sessions, follow=True,
     )
     print(f"[grok] Staged {count} events total")
 
@@ -1705,6 +1921,104 @@ def cmd_codex_retire(args):
     print(f"[codex] Parsing sessions in {sessions_dir}...")
     count = _retire_event_sessions(
         sessions_dir, parse_codex_events, "codex-facts", "codex", conn,
-        dry_run=parsed.dry_run, discover_fn=_discover_codex_sessions,
+        dry_run=parsed.dry_run, discover_fn=_discover_codex_sessions, follow=True,
     )
     print(f"[codex] Staged {count} events total")
+
+
+def cmd_opencode_retire(args):
+    """Parse the sessions in OpenCode's database and stage decision events for review."""
+    import argparse
+    parser = argparse.ArgumentParser(prog="gaius opencode-retire")
+    parser.add_argument("--database", default=str(OPENCODE_DB))
+    parser.add_argument("--dry-run", action="store_true")
+    parsed = parser.parse_args(args)
+
+    if _held_back():
+        sys.exit(1)
+    conn = init_db()
+
+    print(f"[opencode] Parsing sessions in {parsed.database}...")
+    count = _retire_event_sessions(
+        Path(parsed.database), parse_opencode_events, "opencode-facts", "opencode", conn,
+        dry_run=parsed.dry_run, discover_fn=_discover_opencode_sessions, reread=True,
+    )
+    print(f"[opencode] Staged {count} events total")
+
+
+def cmd_agy_retire(args):
+    """Parse agy (Google Antigravity CLI) sessions and stage decision events for review."""
+    import argparse
+    parser = argparse.ArgumentParser(prog="gaius agy-retire")
+    parser.add_argument("--dir", default=str(_agy_dir()))
+    parser.add_argument("--dry-run", action="store_true")
+    parsed = parser.parse_args(args)
+
+    if _held_back(opencode=False, agy=True):
+        sys.exit(1)
+    conn = init_db()
+
+    print(f"[agy] Parsing sessions in {parsed.dir}...")
+    try:
+        count = _retire_event_sessions(
+            Path(parsed.dir), parse_agy_events, "agy-facts", "agy", conn,
+            dry_run=parsed.dry_run, discover_fn=_discover_agy_sessions, reread=True,
+        )
+    except AgyIndexError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"[agy] Staged {count} events total")
+
+
+def cmd_agy_scope(args):
+    """May an agy session in these folders get memory? Exit code 0 yes, 3 left out, 4 nobody can say.
+
+    `retire.exclude_dirs.agy` must be there; an empty list leaves nothing out. Without a folder: are
+    the settings clear?
+    """
+    parser = argparse.ArgumentParser(prog="gaius agy-scope", description=cmd_agy_scope.__doc__)
+    parser.add_argument("folder", nargs="*")
+    parser.add_argument("--session", action="store_true", help="a session asks, so no folder is not a yes")
+    ns = parser.parse_args(args)
+    try:
+        check_retire_settings(opencode=False, agy=True)
+        if ns.session and not all(Path(f).is_absolute() for f in ns.folder or [""]):
+            raise RetireSettingsError("the session does not name its folder")
+    except RetireSettingsError as e:
+        print(f"agy gets no memory: {e}")
+        return 4
+    if any(_is_excluded(f, _excluded_dirs("agy")) for f in ns.folder):
+        print("left out")
+        return 3
+    print("in" if ns.session else f"agy memory: settings are clear, {len(_excluded_dirs('agy'))} folder(s) left out")
+    return 0
+
+
+def cmd_opencode_scope(args):
+    """May this OpenCode session get memory and mail? Exit code 0 yes, 3 left out, 4 nobody can say.
+
+    Without a session: are the settings clear? One line says so, for the nightly log.
+    """
+    parser = argparse.ArgumentParser(prog="gaius opencode-scope", description=cmd_opencode_scope.__doc__)
+    parser.add_argument("session", nargs="?")
+    parser.add_argument("--servers", action="store_true",
+                        help="print the model servers of others that may get memory (opencode.memory_servers), as JSON")
+    ns = parser.parse_args(args)
+    session = ns.session
+    try:
+        if ns.servers:
+            print(json.dumps(opencode_servers()))
+            return 0
+        if session is None:
+            check_retire_settings()
+            print(f"OpenCode memory and mail: settings are clear, {len(_excluded_dirs('opencode'))} folder(s) left out, "
+                  f"{len(opencode_servers())} server(s) of others allowed")
+            return 0
+        if opencode_left_out(session, OPENCODE_DB, _core.DB_PATH):
+            print("left out")
+            return 3
+    except (RetireSettingsError, LookupError) as e:
+        print(f"OpenCode gets no memory and no mail: {e}")
+        return 4
+    print("in")
+    return 0

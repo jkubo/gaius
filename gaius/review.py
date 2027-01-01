@@ -41,18 +41,12 @@ from gaius.leitner import (
     grade,
     item_weight,
 )
+from gaius.harness_names import AGENT_ENV
 from gaius.scoring import load_domain_stats, BOOTSTRAP_THRESHOLD, inference_urgency
 
 # Agent harnesses set these. `gaius quiz` writes confidence_source='human' on
 # confirm, so an agent running it forges the corpus_audit trust anchor.
-_AGENT_ENV = (
-    "CODEX_THREAD_ID",
-    "CODEX_SESSION_ID",
-    "GROK_AGENT",
-    "GROK_SESSION_ID",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-)
+_AGENT_ENV = (*AGENT_ENV, "CLAUDE_CODE_ENTRYPOINT")
 
 # One sitting. Default is 10; the flag had no ceiling, so `--budget` equal to
 # the eligible-corpus size would walk every fact in a single invocation.
@@ -619,7 +613,7 @@ def _resolve_fact_id(args, cmd_name: str) -> int:
 
 
 def _human_confirm(conn, fact_id, *, checked=False):
-    """Called only after require_human. Keep endorsement and check dates separate."""
+    """After a human CLI or authenticated dispute review. Never infer a check."""
     now = datetime.now(timezone.utc).isoformat()
     updated = conn.execute(
         "UPDATE facts SET review_state='confirmed', confidence=1.0, confidence_source='human', "
@@ -776,6 +770,7 @@ def _quiz_eligible(conn) -> list:
           AND (outcome IS NULL OR outcome != 'rejected')
           AND COALESCE(review_state, '') != 'rejected'
           AND COALESCE(fact_type, 'operational') != 'live'
+          AND (COALESCE(review_state, '') != 'deferred' OR julianday(reopen_at) <= julianday('now'))
         """
     ).fetchall()
 

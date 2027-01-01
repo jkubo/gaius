@@ -181,3 +181,29 @@ def test_live_facts_are_not_eligible(tmp_path, monkeypatch, capsys):
     cmd_quiz(["--report"])
     out = capsys.readouterr().out
     assert "eligible: 0" in out
+
+
+@pytest.mark.parametrize("var", (
+    "OPENCODE_SESSION_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+))
+def test_running_as_agent_sees_opencode_and_agy(monkeypatch, var):
+    for k in _AGENT_ENV:
+        monkeypatch.delenv(k, raising=False)
+    assert running_as_agent() is False
+    monkeypatch.setenv(var, "1")
+    assert running_as_agent() is True
+    with pytest.raises(SystemExit) as ei:
+        require_human("quiz")
+    assert ei.value.code == 2
+
+
+def test_agent_env_shared_with_concord_lead():
+    from gaius import concord_lead, harness_names
+
+    assert concord_lead.AGENT_ENV is harness_names.AGENT_ENV
+    assert set(harness_names.AGENT_ENV) < set(_AGENT_ENV)
+    assert "CLAUDE_CODE_ENTRYPOINT" in _AGENT_ENV
+    assert "CLAUDE_CODE_ENTRYPOINT" not in harness_names.AGENT_ENV

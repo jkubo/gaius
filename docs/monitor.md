@@ -17,6 +17,19 @@ worker as offline on installations that use direct ranking. Most
 installations should leave `--managed` off. That option expects a warm worker
 and separately installed standalone hooks from a matching source checkout.
 
+## Comparing prompt policies
+
+Inspect `retrieval.context_policies` in `gaius monitor --json`. For each
+policy, divide `selected` and `empty` by `completed` when it is nonzero.
+These give notes per retrieval and the share with no mined notes.
+`excluded` counts [filter reasons](retrieval.md#prompt-policies).
+One request can exclude several candidates. The `incomplete` counter
+counts withheld groups. Manual previews also count. A high empty rate
+can reflect useful abstention or a scope parser missing relevant evidence.
+Check a labeled sample before changing the policy.
+Keep time windows, clients and workloads comparable. Confirm correctness
+separately before interpreting fewer notes as an improvement.
+
 ## Recording history
 
 ```sh

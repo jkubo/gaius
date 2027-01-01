@@ -70,7 +70,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(L, "INJECT_MIN_PRIORITY", 0.0)
     conn = _core.init_db(tmp_path / "facts.db")
     gfacts.upsert_fact(conn, "networking", "seed", f"{TERM} corpus seed",
-                       "operator", "s1", "test")
+                       "claudeus", "s1", "test")
     conn.commit()
     conn.close()
     return tmp_path

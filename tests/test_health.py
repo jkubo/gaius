@@ -154,6 +154,21 @@ def test_trace_population_evidence_and_matched_residuals(stores):
     assert CANARY not in json.dumps([out, health.assessment(out, [])], allow_nan=False)
 
 
+def test_delivered_is_shown_and_not_unknown():
+    db = sqlite3.connect(":memory:")
+    db.execute("""CREATE TABLE hook_deliveries (
+        harness, event, status, started_at, finished_at, elapsed_ms, inline_units, clipped,
+        prompt_event_id)""")
+    db.execute("""INSERT INTO hook_deliveries VALUES
+                  ('grok','UserPromptSubmit','delivered',50,60,50,250,0,NULL)""")
+    groups, _ = health._delivery(db, 0, 100, {}, {})
+    row = groups[0]
+    assert row["unknown"] == 0
+    assert row["eligible"] == 1
+    assert row["emitted_inline"] == 1
+    assert row["ok"] == 0
+
+
 def test_bad_worker_and_malformed_trace_do_not_poison_other_aggregates(stores, monkeypatch):
     facts, tel, db = stores
     monkeypatch.setattr(rankd, "_request", lambda message: {"state": CANARY, "entries": CANARY})

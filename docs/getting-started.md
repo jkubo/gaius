@@ -6,30 +6,28 @@ automatic context.
 
 ## Install
 
-Use Python 3.11 or newer. The examples use a POSIX shell. The distribution
-on [PyPI](https://pypi.org/project/gaius-memory/0.5.0/) is `gaius-memory`.
-Both the Python import and the command are `gaius`.
+Use Python 3.11 or newer. The examples use a POSIX shell. The distribution on
+[PyPI](https://pypi.org/project/gaius-memory/0.6.0/) is `gaius-memory`. Both
+the Python import and the command are `gaius`.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'gaius-memory==0.5.0'
+python -m pip install 'gaius-memory==0.6.0'
 python -m pip show gaius-memory
 command -v gaius
 command -v gaius-hook
 gaius monitor --help
 gaius inject --help
-gaius changes --help
-gaius practice --help
-gaius messages --help
-gaius deck --help
+gaius actions --help
+gaius concord --help
 ```
 
 For a source installation, activate a fresh environment and install the
-[versioned source](https://github.com/jkubo/gaius/tree/v0.5.0).
+[versioned source](https://github.com/jkubo/gaius/tree/v0.6.0).
 
 ```sh
-git clone --depth 1 --branch v0.5.0 https://github.com/jkubo/gaius.git
+git clone --depth 1 --branch v0.6.0 https://github.com/jkubo/gaius.git
 cd gaius
 python -m pip install .
 ```
@@ -37,14 +35,11 @@ python -m pip install .
 The core uses PyYAML and SQLite. The walkthrough needs no embedding
 service, agent, plugin or API key.
 
-Try the [offline exercise](https://github.com/jkubo/gaius/releases/download/v0.5.0/quartz.html)
-in your browser, [practice a configuration change](changes.md) or run
-a [simulated review exchange](concord.md#7-session-messages).
+## Upgrade from 0.5
 
-## Upgrade from 0.4
-
-Follow the [0.5 release checklist](release-0.5.0.md#upgrade-from-040).
-The CLI, plugin and optional MCP registration should use the same version.
+Follow the [0.6.0 release notes](release-0.6.0.md#upgrade-from-050). Keep the
+CLI, plugin and optional MCP registration on the same version. Existing prompt
+hooks keep classic selection unless you opt into `GAIUS_CONTEXT_POLICY=adaptive`.
 
 ## Upgrade from 0.2
 
@@ -53,8 +48,8 @@ The CLI, plugin and optional MCP registration should use the same version.
    locations. Use a SQLite-aware backup or copy the entire data directory
    with writers stopped so pending WAL changes stay with their databases.
 2. In the environment your harness uses, run
-   `python -m pip install --upgrade gaius-memory==0.5.0`. Keep any
-   extras you depend on, for example `python -m pip install --upgrade 'gaius-memory[mcp]==0.5.0'`.
+   `python -m pip install --upgrade .` from the new checkout. Keep any
+   extras you depend on, for example `python -m pip install --upgrade '.[mcp]'`.
    Keep your existing config. `gaius init` is for first setup.
 3. Run `gaius doctor --json` to inspect versions and existing data.
    `doctor` and `search` leave the schema alone. `gaius stats` opens the
@@ -113,12 +108,14 @@ quality nor agent performance.
 
 ## Choose which sessions to import
 
-Run `gaius init` once. It writes `~/.gaius/config.yaml` and creates a
-memory directory with a `domain` subdirectory. Choose `claude`, `gemini` or
-`vllm` for initial paths, then the `default` or `k8s` preset. The Claude
-option copies a skill to `~/.claude/skills/gaius/SKILL.md`. Back up any
-local edits there first. The Gemini option writes
-`~/.gaius/skill-prompt.md`. Neither step enables automatic context.
+Run `gaius init` once (or `gaius init --backend <name> --yes` non-interactively).
+It writes `~/.gaius/config.yaml` and creates a memory directory with a `domain`
+subdirectory. Supported `--backend` values are `claude`, `codex`, `grok`,
+`opencode`, `agy`, plus legacy `gemini` and `vllm`, paired with the `default`
+or `k8s` preset. The Claude option copies a skill to
+`~/.claude/skills/gaius/SKILL.md` (back up local edits first). For `opencode`
+and `agy`, `gaius init` writes a starter `retire.exclude_dirs` entry so you can
+list private folders right away. Neither step enables automatic context.
 
 Check the paths in `~/.gaius/config.yaml` before importing, including
 `sessions_dir`, `extra_sessions_dir`, `memory_dir`, `domain_dir` and
@@ -129,17 +126,86 @@ The [default preset](../gaius/presets/default.yaml) and
 
 | Command | Inputs |
 |---|---|
-| `gaius retire` | Direct `*.jsonl` files in `sessions_dir`, a configured extra directory, plus local Grok and Codex sessions if present |
+| `gaius retire` | Direct `*.jsonl` files in `sessions_dir`, a configured extra directory, plus local Grok, Codex, OpenCode and agy sessions if present |
 | `gaius codex-retire` | Codex rollouts in `~/.codex/sessions` |
 | `gaius grok-retire` | Grok sessions in `~/.grok/sessions` |
-| `gaius harvest` | Eligible Gemini CLI sessions in `~/.gemini/tmp` |
+| `gaius opencode-retire` | OpenCode sessions in `~/.local/share/opencode/opencode.db` |
+| `gaius agy-retire` | agy (Google Antigravity CLI) sessions in `~/.gemini/antigravity-cli` |
+| `gaius harvest` | Legacy Gemini CLI sessions in `~/.gemini/tmp` (different program from agy; still read, gets nothing new) |
 
 For Claude, point `sessions_dir` at the project directory that directly
 contains its JSONL files. The default parent may contain only project
-subdirectories. The main scan also checks Grok and Codex when you use
+subdirectories. The main scan also checks Grok, Codex, OpenCode and agy when you use
 `retire --format claude`. To confine a test to one file, use the isolated
 example above. For another input format, see the
 [session schema](session-jsonl-schema.md).
+
+OpenCode is read only after you say which of its folders to leave out, in
+`~/.gaius/config.yaml`. An empty list, `opencode: []`, means none. For Grok the list is
+optional. A setting made later does not remove facts already stored.
+
+```yaml
+retire:
+  exclude_dirs:
+    opencode: [~/experiments]
+    grok: [~/experiments]
+```
+
+The settings are checked at every import. If the file cannot be parsed, a key under `retire` is
+unknown or there twice, a value is no list, or a folder does not exist, OpenCode and Grok are not
+read, the other imports go on, and `gaius retire` ends with exit code 1 and one sentence that names
+the mistake. Once it is corrected, the next import reads what waited. If only the list for OpenCode
+is missing, Grok is still read.
+
+A session that was left out once stays out, also when it moves to another folder. So do its
+subagents and its forks. To read one after all, correct the setting, then delete its row from the
+table `left_out_sessions` in `facts.db`. This memory is for OpenCode only: a Grok session is judged
+by its folder each time. Each import prints how many sessions it left out.
+
+The same list decides which OpenCode sessions a plugin may give memory and mail. `gaius opencode-scope`
+says in one line whether these settings are clear, and with a session id whether that session is in
+(exit code 0), left out (3), or nobody can say (4).
+
+For agy (Google Antigravity CLI) the list is `agy:`, and decides about both facts (`gaius retire` /
+`gaius agy-retire`, with the same `left_out_sessions` memory and `retire.exclude_models` filter as
+OpenCode; a session whose folder or parent is not yet known is left out of that run only) and memory
+(`gaius agy-scope --session -- FOLDER...`).
+While the list is missing, agy waits and `gaius agy-scope` exits 4; an empty list leaves nothing out.
+
+OpenCode can also run models on servers of others. The plugin must send memory only to your own
+servers, and to those named here, which are none by default:
+
+```yaml
+opencode:
+  memory_servers: ["https://api.example.com/v1"]
+```
+
+- Name the address, not the provider: a project can give any server any name. Everything below the
+  address counts too.
+- Whoever runs that server can read your memory: each prompt's notes and the text of the session.
+- An address needs `https`, except on this machine, and holds no login. With a mistake in this list,
+  no OpenCode session gets memory or mail, and `gaius opencode-scope` says why.
+- `gaius opencode-scope --servers` prints the list for the plugin.
+
+To keep the answers of some models out, name the models. This works for OpenCode and agy, and is
+empty by default. Both settings belong under one `retire:` key:
+
+```yaml
+retire:
+  exclude_dirs:
+    opencode: [~/experiments]
+  exclude_models: [small-model-7b]
+```
+
+- A name must equal the model's name as OpenCode stores it (`model_version` of a fact), in
+  full and with the same capitals. A part of a name matches nothing.
+- The provider does not matter: `small-model-7b` is left out whoever serves it. If the name
+  itself has a prefix, as in `qwen/qwen3-coder`, the prefix belongs to it.
+- The variant (`high`, `max`) does not matter either. A name with a suffix, such as
+  `small-model-7b-free`, is another model.
+
+Each import prints how many answers it left out per name; a 0 can mean a misspelled name.
+Take a name out of the list and the next import reads its answers.
 
 **Imports can make extracted claims immediately eligible for retrieval.**
 Summaries and the corpus contain session-derived text. Keep
@@ -171,20 +237,21 @@ unchanged. Only record a dated check after verifying its source.
 
 ## Optional integrations
 
-**Command hooks.** Follow [Codex](inject.md#codex) or
-[Claude Code](inject.md#claude-code) setup. Start the harness with the
-virtual environment active or give its hook runner the installed command
-path. Test startup before adding per-prompt retrieval. A hook can send
-history to your model provider on every turn. The plugin also uses Bash
-and Python 3 for injection, `uvx` for MCP and, if installed, `jq` and
-`mnemosyne` for post-edit memory checks.
+**Command hooks.** Follow [Claude Code](inject.md#claude-code),
+[Codex](inject.md#codex), [Grok](inject.md#grok),
+[OpenCode](inject.md#opencode), or [agy](inject.md#agy) setup. Start the
+harness with the virtual environment active or give its hook runner the
+installed `gaius-hook` path. Test startup before adding per-prompt retrieval. A
+hook can send history to your model provider on every turn. The Claude plugin
+also uses Bash and Python 3 for injection, `uvx` for MCP and, if installed,
+`jq` and `mnemosyne` for post-edit memory checks.
 
 **MCP.** For a standalone registration using the same checkout and
-environment, run the following. Skip this if
+environment, run the following from the source directory. Skip this if
 the Claude plugin already registers the server.
 
 ```sh
-python -m pip install 'gaius-memory[mcp]==0.5.0'
+python -m pip install '.[mcp]'
 claude mcp add gaius -- "$(command -v gaius-mcp)"
 ```
 
@@ -211,5 +278,10 @@ RAM and serves automatic fact ranking separately from embedding.
   [alert thresholds](health-signals.md).
 - Run `gaius domains` to inspect topic suggestions and uneven coverage.
   [Domain advice](domain-advice.md) explains when evidence is sufficient.
+- Run `gaius actions --failed` to inspect failing or repeated tool calls across
+  harnesses ([actions guide](actions.md)).
+- Optional human-in-the-loop tools: [spaced fact review](quiz.md),
+  [source-linked question decks](decks.md), and
+  [configuration-change practice](changes.md).
 - [Compare context policies](inject.md#compare-context-policies) using
   independently verified outcomes before changing the defaults.

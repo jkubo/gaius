@@ -17,7 +17,7 @@ instead of defensively re-verifying the whole world every turn.
 
 ---
 
-## Coordination tools
+## The four primitives
 
 ### 1. Claims — advisory leases
 
@@ -100,12 +100,15 @@ on top (registries have no GC):
 | Harness | Source |
 |---------|--------|
 | Claude Code | `~/.claude/sessions/{pid}.json` (`sessionId`, `name`, `status`, …) |
-| Codex (configured below) | `~/.codex/session_index.jsonl` plus an optional hook mapping on Linux |
+| Codex | Config-declared `jsonl` reader in `~/.gaius/config.yaml` (`concord.harnesses`, `session_index.jsonl`, liveness `none`, 4h window). The index date moves only when a thread is named, so the time its `sessions/**/rollout-*-<id>.jsonl` was last written counts too |
 | Grok Build | `~/.grok/active_sessions.json` (`session_id`, `pid`, `cwd`); title from per-session `summary.json` when present |
+| OpenCode v2 | `~/.local/share/opencode/opencode.db` (`session_v2`, read-only): top-level sessions active in the last 4 h. It records no pid, so a session closed within that time still shows. A session marked busy but unchanged for 15 minutes shows as `unknown`. Title and folder are left out on purpose: every Claude session prints this list at startup, and a title can give away work that session should not know about |
+| agy | `~/.gemini/antigravity-cli/presence/<id>.lock` held open by a living `agy` process of this user, joined with `conversation_summaries.db` (`waiting`, `busy`, `idle`, `?`). Sub-agents, title and folder are left out on purpose |
 
-Self-identity for claims: `CLAUDE_CODE_SESSION_ID` / `GROK_SESSION_ID`, else Grok
-pid-ancestry match against `active_sessions` (tool shells often lack the env var),
-else `shell-<ppid>`. Roster lines are tagged `[claude]` / `[grok]`.
+Self-identity for claims: `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID` / `CODEX_THREAD_ID`,
+`GROK_SESSION_ID`, `OPENCODE_SESSION_ID`, or `ANTIGRAVITY_CONVERSATION_ID`, else
+pid-ancestry match against the registry, else `shell-<ppid>`. Roster lines are tagged
+`[claude]`, `[codex]`, `[grok]`, `[opencode]`, or `[agy]`.
 
 **Shared helper (do not re-copy the registry):** `gaius.concord._live_sessions(harness=None)`
 is the single reader used by roster/status/brief and by the baton watcher.
@@ -175,110 +178,49 @@ handed-off work.
 > terminal). Saturation is surfaced instead by the `gaius-statusline` context-band bar
 > (🟢→🟡→🟠→🔴), which appends `⚑ baton` at ORANGE/RED.
 
-### 7. Session messages
+### 7. Session messages (`gaius messages` / `gaius concord msg`)
 
-Use `gaius messages sessions` to find the full ID of the other terminal.
-`gaius messages` and `gaius concord msg` use the same local database.
-For an independent review, send the commit and the path to the brief. Let
-the reviewer choose their tests and reply with a report path. Both sides
-need access to any path they exchange. Files and transcripts stay in place.
-
-Try the [scripted exchange](../examples/messages/demo.py) from a checkout
-with `python3 -I examples/messages/demo.py`. It uses two fictional sessions
-and one disposable mailbox. Watch the receipt change after an explicit
-read. The example contacts no model or shared service.
-
-For example, in a session where the reviewer is named `reviewer`, run
+`gaius messages` and `gaius concord msg` share the same local SQLite mailbox.
+Use `gaius messages sessions` (or `gaius concord roster`) to look up the full
+ID of another live session on Claude Code, Codex, Grok, OpenCode, or agy. Try
+the [scripted exchange](../examples/messages/demo.py) from a source checkout
+with `python3 -I examples/messages/demo.py`.
 
 ```bash
-gaius messages sessions
-gaius messages send reviewer "Review the commit and scope in review/brief.md"
-gaius messages sent --json
+gaius messages sessions                                             # list live sessions with full IDs
+gaius messages send reviewer "check the migration lock"             # roster name or session-id prefix
+gaius messages reply f8aa28bc "verified, lock clears cleanly"       # reply to an incoming direct message
+gaius messages thread f8aa28bc --json                               # inspect direct thread without marking read
+gaius messages wait --reply-to f8aa28bc --timeout 60 --json         # bounded 0–300s wait (exit 0 match / 3 timeout)
+gaius concord msg send '*' "freezing subsystem:db for 20m"          # broadcast to every live session
+gaius concord msg send '*' "STOP: primary is wedged" --urgent       # may refuse sibling Stops
+gaius concord msg send "Chat page" "please take this on" --wake     # also start if idle (Codex, OpenCode)
+gaius concord msg wait                                              # background wait for incoming mail
+gaius concord msg read                                              # print unread bodies and mark them read
+gaius concord msg inbox [--all]                                     # peek; marks nothing
+gaius concord msg sent                                              # per-recipient receipts: who got it, when, at which boundary
 ```
 
 Send and reply accept up to 2,000 characters after trimming surrounding
-whitespace. Longer messages fail before local or shared delivery. For
-longer reviews, send a summary and a path the recipient can access.
-If an older client submits an oversized message to a shared service,
-the receiving client replaces its body with a request to resend.
-
-In the receiving session, use `gaius messages inbox` to preview mail.
-The text views of inbox and sent label shortened previews. Their JSON
-views include each stored body in full.
-`gaius messages read` prints unread messages and records read receipts.
-For a request whose ID starts with `f8aa28bc`, the reviewer can run
-
-```bash
-gaius messages reply f8aa28bc "Report in review/findings.md"
-gaius messages thread f8aa28bc --json
-```
-
-The ID can be a full message ID or a unique prefix of at least eight
-characters. Replies target only the original session ID. If you use the
-older `send --reply-to` syntax, supply the full parent ID so `thread` and
-`wait` can link the reply.
-
-Threads show linked direct messages between the same two sessions in
-time order. By default they show up to 100 recent messages. Use `--limit`
-for 1–500 or `--session` with a full local session ID to inspect from
-another shell.
-Viewing a thread leaves the recipient's unread state alone. Anyone who
-can read this account's mailbox can inspect its history.
-
-**Waiting is opt-in.** An active Codex or Claude Code session can run one
-foreground wait. The default checks the local mailbox for 30 seconds. For
-example, the sender of the request above can wait for its direct reply.
-
-```bash
-gaius messages wait --reply-to f8aa28bc --timeout 60 --json
-```
-
-Omit `--reply-to` to accept any unread direct message. Set `--timeout 0` for
-one local check or choose up to 300 seconds. Add `--pull` with a positive
-timeout to copy incoming mail from a configured shared inbox at most every
-five seconds. Other waits stay local. The result contains only status and
-an ID. Unusual IDs may be omitted. A match exits 0, a timeout exits 3, and
-errors exit 1 or 2. A wait leaves receipts and notices alone. The session
-can then inspect a thread or explicitly read its mail. No process stays
-behind and no idle session is resumed.
-
-**Receipts are local.** `unconfirmed` means no receipt has been observed,
-`notified` means a hook printed a notice, and `read` means the message
-body was printed by the read command. A remote read can remain unconfirmed
-on this machine. `bus_entry_id` identifies the shared entry when available.
-
-If a shared service is configured, sends also go there. Use `--require-bus`
-on send or reply to withhold local delivery unless the service returns
-an entry ID. A timeout
-can leave remote acceptance uncertain. Check the shared history before
-retrying. A server response alone cannot establish persistence after a crash.
-Without that flag, an older server can acknowledge a send without
-returning an ID, and local mail still works during an outage. An isolated
-`--db` never connects to the service.
-
-The original commands remain available.
-
-```bash
-gaius concord msg send ansible-16 "your PR reverts #772—rebase first"   # roster name
-gaius concord msg send 01a0d32d "lint is fixed, re-run"                   # session-id prefix (≥6)
-gaius concord msg send '*' "freezing subsystem:drbd for 20m"              # every live session
-gaius concord msg send '*' "STOP: etcd is wedged" --urgent                # may refuse sibling Stops
-gaius concord msg read               # print unread bodies and mark them read (the pull)
-gaius concord msg inbox [--all]      # peek; marks nothing
-gaius concord msg sent               # per-recipient receipts: who got it, when, at which boundary
-```
+whitespace; longer bodies fail before local or shared delivery. Pass
+`--require-bus` to withhold local delivery unless a configured shared bus
+returns a ledger entry ID.
 
 **Hooks deliver a NOTICE, never the body.** Sender, harness, count, ids, urgent flag, and
 "read with `gaius concord msg read`". The body reaches a model only as the output of a
-`msg read` the agent chose to run. This is the 2026-07-21 cross-session-awareness protocol
-(`specs/cross-session-awareness-protocol.md`): mid-flight delivery is for awareness-class,
-structured, non-directive deltas only; peer prose mid-flight is out, after the RDS incident
-(a peer-written note acted on without validation). J chose this shape 2026-09-27 over
-superseding that line.
+`msg read` the agent chose to run, keeping mid-flight delivery strictly non-directive.
 
-Addresses come from the roster, so a Claude, Codex or Grok session is reached the same way
+Addresses come from the roster, so a Claude, Codex, Grok, OpenCode or agy session is reached the same way
 (Claude's own `SendMessage` only ever reached other Claude sessions). An ambiguous or dead
 address is **refused**, never guessed.
+
+OpenCode needs a plugin that asks for mail between two steps and at the end of a turn. A server that
+runs one signs `~/.gaius/opencode-mail/<pid>` with its start time (`concord_opencode.py`). Without such a
+server on this machine a direct message to an OpenCode session is refused, and so is one to a session
+that `retire.exclude_dirs.opencode` [leaves out](getting-started.md), or any while these settings are not
+clear. `gaius opencode-scope` says which. Subagents get no mail. The session holds only a sentence that
+mail waits and a placeholder. The plugin puts the notice in when the request goes to a model server that
+[may have it](getting-started.md); any other model sees the sentence alone.
 
 **Delivery is at hook boundaries, and "realtime" means the next one.** No agent can ingest
 anything mid-generation, so there is no socket (the 2026-07-28 decision still holds: a push
@@ -289,7 +231,12 @@ transport only moves the wait). What each boundary does:
 | working | its next tool call—**bypasses** the 45s delta rate limit | PostToolUse `gaius-concord-delta` |
 | finishing a turn | before it goes idle: the Stop is **refused** with the mail as the reason | Stop `gaius-concord-inbox` |
 | prompted by its operator | its first tool call, or its Stop, in the new turn | the two rows above |
-| parked, nobody typing | **nothing fires**—there is no wake path yet | n/a |
+| working in OpenCode, or finishing a turn there | its next step, or once more at the end of the turn, at most once per typed prompt | the plugin |
+| working in agy, or finishing a turn there | its next model call (`PreInvocation`), or at `Stop` (`continue` on `NO_TOOL_CALL`) | `gaius-hook-agy` |
+| idle or closed Codex, sender passed `--wake` | a new turn, within seconds | `codex queue --resume` |
+| idle OpenCode, sender passed `--wake` | a new turn, within seconds | OpenCode's background server |
+| idle Claude or agy running `msg wait` in the background | a new turn, when the wait ends | the harness's own task notification |
+| parked, neither of those | **nothing fires** until someone prompts it | n/a |
 
 Mail moves only when a hook passes `--boundary` (`tool` or `stop`). Callers that predate
 mail (`gaius-inject-prompt`, `gaius-inject-grok`, an old installed delta hook) call
@@ -306,30 +253,123 @@ for broadcasts) lets hooks skip SQLite on the tool calls with no mail. Receipts 
 commit only after the text is printed (at-least-once). The mail phase waits at most 1.5s for
 the write lock, below the hooks' 4s kill; any failure re-rings the doorbell and is logged to
 `~/.gaius/logs/concord-mail.log`, so a busy DB delays a notice and never strands it. Broadcasts are news for an hour; undelivered
-direct mail expires after a day. With a shared service, `gaius concord sync`
-also pulls remote messages and sends session presence and findings.
+direct mail expires after a day.
 
-**Codex identity.** To include the Codex session index, add its entry
-under `concord.harnesses` in `~/.gaius/config.yaml`.
+**Waking.** `--wake` starts one Codex session, whether it is closed, in the background or open in
+a window. The turn it gets is the notice, never the body. A wake grants nothing: an open window
+runs the turn with its own settings, and any other session is run **read-only** by Codex's
+background server, even one that was started with write access (measured 2026-12-24, codex 0.180),
+so it has to ask for each write. For a long build, keep the session open in a window. A wake costs
+the recipient a turn, so it is opt-in per message, refused for `'*'`, and capped at 10 an hour per
+recipient (`wakes` table) so two agents cannot start each other forever. If the start fails the message is still delivered and
+the command exits 3. An OpenCode session is started through OpenCode's background server, with its own
+settings; the server's address and login are read from OpenCode's `service.json` and only used on this
+machine. One that is already working is not started: it sees the notice at its next step. Claude
+and agy sessions cannot be started from outside: after sending work out they run `msg wait`
+in the background, and their harness starts a turn when the answer ends the wait. A Grok session
+cannot be started from outside either; it sees mail at its next prompt.
 
-```yaml
-concord:
-  harnesses:
-    - name: codex
-      shape: jsonl
-      path: ~/.codex/session_index.jsonl
-      liveness: none
+**Codex identity.** Codex names itself in its tool shells (`CODEX_SESSION_ID`, 0.180), and
+`_self_session` takes that first. It has to: the background server runs many sessions under one pid.
+For a Codex without that env, its PostToolUse hook records `codex-pid → session-id`
+(`~/.gaius/concord-pids/`) and `_self_session` walks the caller's ancestry to it; before its first
+completed tool call such a session is anonymous (`shell-<ppid>`), and `msg send` says so. Identity
+follows the NEAREST harness process above the caller: a Codex launched from Claude's Bash inherits
+`CLAUDE_CODE_SESSION_ID`, and must not send as its parent.
+
+### 8. Leads—who runs which session graph
+
+```bash
+gaius concord lead grant media codex-voice --worker codex-art=author --for 12h \
+    --quote "codex-voice leads media, codex-art works for it" --where "chat, 27 Dec"
+gaius concord lead seat media codex-cut --quote "add codex-cut" --where "chat, 27 Dec"
+gaius concord lead unseat media codex-cut
+gaius concord lead revoke media
+gaius concord lead list [--json]
 ```
 
-The newest valid title record wins. Index entries without a process ID
-age out after four hours. On Linux, an external PostToolUse hook can
-record the session ID in `~/.gaius/concord-pids/` under the Codex process
-ID. The package reads these mappings. You supply the hook that writes
-them. The roster also accepts a matching live process even when the title
-is older. Gaius checks the process owner, name and start time before
-using that mapping. A fresh remote registration can supersede an expired
-local record. Without a hook mapping, tools may report an anonymous
-sender. A session waiting for its next prompt stays idle.
+A session graph is a few sessions working on one thing. The **lead** runs it, on a lease from the
+operator. A lease covers one graph for three days by default and seven at most. It never renews itself. When it ends, its workers'
+seats end too, and more time is a new grant. An agent may type the command, but only with the operator's
+own words in `--quote`; `me` stands for the session typing it. Ending a lease or a seat needs no quote.
+
+When the operator names a successor up front, include `--successor` with that session
+in the original grant. The current lead or operator can run `gaius concord lead handoff media`
+for the example graph above if it has a successor. The successor must have a free seat and
+meet the graph’s harness rules. The handoff preserves the workers, lease ID and deadline.
+The former lead immediately loses its seat. Each lease permits one such transfer.
+
+- One lead per graph, and one seat per session: it leads or works in one graph.
+- **A lease is not permission.** It allows running that graph. Every other gate stays as it was.
+- The roster shows `LEAD:media 23h59m`, `worker:media` or `LEAD expired`. The operator's terminal shows
+  all of them. An agent sees only its own graph, and a worker only itself, so one graph does not learn
+  about another here. Anything with an agent above it, or an agent's variables in its environment,
+  counts as an agent.
+- **It is cooperative.** Every session runs as the same user, so an agent can read the database, edit it
+  or invent a quote. The record makes that visible. It does not prevent it.
+- Every step and every refusal is a row in `lead_events`, chained by hash and replayed on each read. If
+  a row was changed, removed or could not have happened, the roster says `LEAD state error` and nobody
+  is a lead. The operator repairs it: copy `concord.db`, then
+  `DELETE FROM lead_events WHERE seq >= <the row it names>` and grant again. An agent does this only when
+  told to.
+
+**The whole picture, drawn like `tree`:**
+
+```bash
+gaius concord tree           # operators, their graphs, and who works in each
+gaius concord tree --all     # also the closed graphs: no lease, no pane, nothing waiting for you
+gaius concord tree --json    # the same tree for a page
+```
+
+```
+operators
+└── planner [claude] idle · claude-planner
+    └── media · 1d04h left · written 9m ago
+        ├── lead: codex-voice [codex] working · codex-voice-2
+        └── author · working · draft 2/3 · codex-art
+            └── reviewer · idle · done · claude-check
+
+graphs with no operator on record
+└── docs · written 3h10m ago
+    └── writer · closed · draft · old-pane
+```
+
+- The operator here is the session that recorded the grant, while it is open. Otherwise it is the lead.
+  A session that sits in tmux has the name to attach to at the end of its line.
+- A graph file (`<name>.yaml` in `~/.gaius/graphs`, or the folder in `GAIUS_GRAPHS`) says what its lead last
+  wrote down. The word after a node's name is read from tmux and the roster at that moment, so the two can
+  differ: `closed` and `agent exited` mean nobody works there, whatever the file says. `open` means the pane
+  is there and does not tell whether a turn is running.
+- A node stands under the one it waits for. One that waits for several stands at the graph's own level and
+  names them (`after a, b`).
+- A graph with no lease is listed as having no operator on record. A `lead grant` moves it under its operator.
+- Who may see what is the same as for `lead list`.
+
+**Leads write to each other by graph**, so nobody needs to know which session leads it:
+
+```bash
+gaius concord lead send media ask "Is the clip ready?" --for 12h      # open for 1 day by default, 7 at most
+gaius concord lead send docs answer "Yes" --result accepted --reply-to 1a2b3c4d
+gaius concord lead send media handoff "Final text" --file ./card.md   # path and digest, not the content
+gaius concord lead send media notice "docs is done" --label workers   # its workers may see it too
+gaius concord lead send media stop "You are writing to our folder"
+gaius concord lead inbox [--all]
+```
+
+- Only an active lead sends or reads. The operator's terminal shows every message and marks none read.
+- A message is information. The other lead decides, and it is never the operator's go.
+- An `ask` or `stop` is answered `accepted`, `declined` or `done`. Unanswered when its time is up, it is
+  closed and not accepted. A `notice` gets no reply.
+- Between two graphs: 2 open asks, 20 messages in 24 hours, 4 replies in a thread. The same ask is not
+  sent twice under one lease. `stop` and its answers are never held back. At a limit, both carry on with
+  their own work and tell the operator.
+- A wrong message is refused whole. Nothing is shortened or repaired, and nothing looks for secrets in it.
+- The text is an event in `lead_events`. The other lead also gets it as mail, and so it is in the chat
+  history, which every agent can search: `--label leads` asks the other lead not to pass it on, and does
+  not hide it. A lead whose OpenCode session gets no mail runs `lead inbox` itself.
+- Where a deployment names opposed graphs, their leads cannot write to each other, their messages to
+  others stay out of mail and history, and their sessions can send ordinary mail only inside their graph.
+  A session that served one side never writes to one that served the other, even after its lease ended.
 
 ---
 
@@ -391,12 +431,14 @@ fi
 **PostToolUse (all tools)**—`hooks/gaius-concord-delta`: the same delta mid-loop, rate
 limited to once per 45s per session, plus mail whenever that session's doorbell rang. Shared
 cursor with the prompt hook, so a delta is delivered by whichever boundary fires first.
-Wired for Claude (`settings.json`, matcher `*`), Grok (`grok-hooks.gaius-concord-delta.json`)
-and Codex (`~/.codex/hooks.json`, trusted by the operator in Codex).
+Wired for Claude (`settings.json`, matcher `*`), Grok (`grok-hooks.gaius-concord-delta.json`),
+Codex (`~/.codex/hooks.json`, trusted by the operator in Codex), OpenCode (plugin via `gaius-opencode`),
+and agy (`hooks/agy-hooks.json` via `gaius-hook-agy mail`).
 
 **Stop**—`hooks/gaius-concord-inbox`: refuses the stop while mail the policy allows at
 `stop` is unread; the reason is the notice plus "run `gaius concord msg read`". Stat-only
-when no doorbell rang. Same three harnesses.
+when no doorbell rang. Wired for all five harnesses (directly on Claude, Grok and Codex; through
+`gaius-opencode` on OpenCode; through `gaius-hook-agy stop` on agy).
 
 **PreToolUse (warn-only)** — if a session is about to run a mutating command on a
 resource another live session has claimed, surface a warning. Query the DB directly
@@ -443,6 +485,6 @@ Deliberate non-features, learned the hard way:
 
 One SQLite file, WAL mode: `~/.gaius/concord.db` (override: `GAIUS_CONCORD_DB`; any DB
 but the default is a sandbox and never reaches the cluster bus).
-Tables: `claims` (partial-unique on active resource), `findings`, `pool_tasks`,
-`session_cursors`. Sidecar by design — coordination churn never touches your fact
+Tables include `claims` (partial-unique on active resource), `findings`, `pool_tasks`,
+`session_cursors` and `lead_events` (append-only). Sidecar by design — coordination churn never touches your fact
 corpus.

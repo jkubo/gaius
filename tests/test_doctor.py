@@ -37,3 +37,45 @@ def test_delivery_latency_includes_failures_but_not_short_prompts():
     assert row["outcomes"]["started"] == 1
     assert row["verification_inline"] is None
     assert doctor.delivery_report(db, 50) == []
+
+
+def test_a_reason_after_error_counts_as_one_error():
+    from gaius import health
+
+    reason = "error: startup lookup failed 3 times"
+    runtime = "error: XDG_RUNTIME_DIR is unset; /run/user/1000 is missing"
+    db = sqlite3.connect(":memory:")
+    db.execute("""CREATE TABLE hook_deliveries (harness, event, status, elapsed_ms, inline_units,
+                  clipped, verification_inline, finished_at, prompt_event_id, started_at)""")
+    for status, latency in ((reason, 600), (runtime, 700)):
+        db.execute("""INSERT INTO hook_deliveries VALUES
+                      ('grok','SessionStart',?,?,0,0,0,50,NULL,10)""", (status, latency))
+    row, = doctor.delivery_report(db, 1)
+    assert row["outcomes"] == {"error": 2}
+    assert reason not in row["outcomes"] and runtime not in row["outcomes"]
+    assert row["timed_attempts"] == 2 and row["p50_ms"] == 600
+
+    health_db = sqlite3.connect(":memory:")
+    health_db.execute("""CREATE TABLE hook_deliveries (
+        harness, event, status, started_at, finished_at, elapsed_ms, inline_units, clipped,
+        prompt_event_id)""")
+    for status, latency in ((reason, 600), (runtime, 700)):
+        health_db.execute("""INSERT INTO hook_deliveries VALUES
+                             ('grok','SessionStart',?,10,20,?,0,0,NULL)""", (status, latency))
+    groups, _ = health._delivery(health_db, 0, 100, {}, {})
+    got = groups[0]
+    assert got["errors"] == 2 and got["unknown"] == 0 and got["eligible"] == 2
+
+
+def test_delivered_rows_count_as_emitted_inline():
+    db = sqlite3.connect(":memory:")
+    db.execute("""CREATE TABLE hook_deliveries (harness, event, status, elapsed_ms, inline_units,
+                  clipped, verification_inline, finished_at, prompt_event_id, started_at)""")
+    for n in range(3):
+        db.execute("""INSERT INTO hook_deliveries VALUES
+                      ('grok','UserPromptSubmit','delivered',10,8,0,0,?,NULL,?)""",
+                   (100.0 + n, 90.0 + n))
+    row, = doctor.delivery_report(db, 1)
+    assert row["emitted_inline"] == 3
+    assert row["outcomes"]["delivered"] == 3
+    assert row["p50_ms"] == 10

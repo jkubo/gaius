@@ -139,6 +139,25 @@ def _deliver(paths):
         db.commit()
 
 
+def test_a_delivered_prompt_counts_as_a_full_prompt():
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE retrieval_traces(prompt_event_id INTEGER PRIMARY KEY, ts, report);
+        CREATE TABLE hook_deliveries(prompt_event_id, event, status, session_hash,
+            finished_at, clipped, selected_units, inline_units);
+    """)
+    now = time.time()
+    db.execute("""INSERT INTO hook_deliveries VALUES
+                  (1, 'UserPromptSubmit', 'delivered', 'session', ?, 0, 10, 10)""",
+               (now - 10,))
+    summary, pending = advice._exposure(db, 24, {}, {})
+    assert summary["full_prompts"] == 1
+    assert pending == []
+    db.execute("UPDATE hook_deliveries SET status='prepared'")
+    summary, _pending = advice._exposure(db, 24, {}, {})
+    assert summary["full_prompts"] == 0
+
+
 def test_rebalance_is_session_balanced_emission_evidence(paths):
     _deliver(paths)
     before = [p.read_bytes() for p in paths]

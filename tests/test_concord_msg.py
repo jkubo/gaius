@@ -20,7 +20,7 @@ HOOKS = Path(__file__).resolve().parents[2] / "hooks"
 LIVE = [
     {"sessionId": "aaaa1111-claude", "name": "ansible-02", "harness": "claude", "status": "busy"},
     {"sessionId": "bbbb2222-codex", "name": "Add easy LLM agent switching", "harness": "codex"},
-    {"sessionId": "cccc3333-grok", "name": "grok-sample", "harness": "grok", "status": "idle"},
+    {"sessionId": "cccc3333-grok", "name": "grok-malint", "harness": "grok", "status": "idle"},
 ]
 A, B, C = "aaaa1111-claude", "bbbb2222-codex", "cccc3333-grok"
 
@@ -32,6 +32,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(cc, "_read_registry", lambda: list(LIVE))
     monkeypatch.setattr(cc, "_nearest_harness", lambda chain=None: ("", []))
     monkeypatch.setenv("HOME", str(tmp_path))  # _mail_log writes under ~/.gaius/logs
+    for k in ("CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_HOME"):  # the suite may run in Codex
+        monkeypatch.delenv(k, raising=False)
     db = str(tmp_path / "c.db")
     cc.init_concord(db).close()
     return db
@@ -42,10 +44,10 @@ def _as(monkeypatch, sid):
     monkeypatch.setattr(cc, "_self_session", lambda: (sid, 0, name))
 
 
-def _send(db, monkeypatch, frm, to, body, urgent=False, reply_to="", capsys=None):
+def _send(db, monkeypatch, frm, to, body, urgent=False, reply_to="", capsys=None, wake=False):
     _as(monkeypatch, frm)
     rc = cc._concord_msg_send(argparse.Namespace(
-        db=db, to=to, body=body, urgent=urgent, reply_to=reply_to, json=False))
+        db=db, to=to, body=body, urgent=urgent, reply_to=reply_to, json=False, wake=wake))
     if capsys:
         capsys.readouterr()
     return rc
@@ -71,8 +73,8 @@ def _id(db, body):
 # ── addressing ───────────────────────────────────────────────────────────────────────
 
 def test_resolve_by_name_prefix_and_broadcast(world):
-    assert cc._resolve_recipient("grok-sample", "x")[0] == C
-    assert cc._resolve_recipient("GROK-SAMPLE", "x")[0] == C
+    assert cc._resolve_recipient("grok-malint", "x")[0] == C
+    assert cc._resolve_recipient("GROK-MALINT", "x")[0] == C
     assert cc._resolve_recipient("bbbb2222", "x")[:3] == (B, "Add easy LLM agent switching", "codex")
     assert cc._resolve_recipient("*", "x")[0] == "*"
 
@@ -128,8 +130,8 @@ def test_oversize_refused_and_previews_labeled(world, monkeypatch, capsys):
 
 def test_anonymous_sender_is_warned(world, monkeypatch, capsys):
     monkeypatch.setattr(cc, "_self_session", lambda: ("shell-4242", 4242, "jkubo"))
-    cc._concord_msg_send(argparse.Namespace(db=world, to="grok-sample", body="hi",
-                                            urgent=False, reply_to="", json=False))
+    cc._concord_msg_send(argparse.Namespace(db=world, to="grok-malint", body="hi",
+                                            urgent=False, reply_to="", json=False, wake=False))
     assert "no session identity (shell-4242)" in capsys.readouterr().err
 
 
@@ -262,7 +264,7 @@ def test_thread_from_legacy_short_reference_and_cycle_is_bounded(world, monkeypa
 
 def test_notice_never_carries_the_body(world, monkeypatch, capsys):
     _send(world, monkeypatch, A, "*", "SECRET-PROSE rm -rf the thing", urgent=True, capsys=capsys)
-    _send(world, monkeypatch, A, "grok-sample", "MORE-PROSE", capsys=capsys)
+    _send(world, monkeypatch, A, "grok-malint", "MORE-PROSE", capsys=capsys)
     out = _brief(world, C, capsys, boundary="stop")
     assert "✉ 2 " in out and "from ansible-02 [claude aaaa1111-claude]" in out
     assert "PROSE" not in out, "a hook-facing notice must never carry a sibling's body"
@@ -282,7 +284,7 @@ def test_direct_notice_once_body_on_read_once(world, monkeypatch, capsys):
 
 
 def test_read_works_without_a_prior_notice_and_suppresses_it(world, monkeypatch, capsys):
-    _send(world, monkeypatch, A, "grok-sample", "pulled early", capsys=capsys)
+    _send(world, monkeypatch, A, "grok-malint", "pulled early", capsys=capsys)
     assert "pulled early" in _read(world, C, capsys)
     assert _brief(world, C, capsys) == ""  # already read: no stale notice afterwards
 
@@ -341,7 +343,7 @@ def test_prompt_scope_with_boundary_carries_findings_and_notice(world, monkeypat
 
 def test_failed_print_leaves_mail_unread(world, monkeypatch, capsys):
     """At-least-once: a receipt must not commit unless the notice was actually emitted."""
-    _send(world, monkeypatch, A, "grok-sample", "check the canary", capsys=capsys)
+    _send(world, monkeypatch, A, "grok-malint", "check the canary", capsys=capsys)
 
     def boom(*a, **k):
         raise BrokenPipeError
@@ -375,7 +377,7 @@ def test_mail_failure_rerings_logs_and_keeps_findings(world, monkeypatch, capsys
 
 def test_overflow_rerings_and_drains_on_next_boundary(world, monkeypatch, capsys, tmp_path):
     for i in range(cc.MSG_RENDER_LIMIT + 2):
-        _send(world, monkeypatch, A, "grok-sample", f"note-{i:02d}", capsys=capsys)
+        _send(world, monkeypatch, A, "grok-malint", f"note-{i:02d}", capsys=capsys)
     bell = tmp_path / "concord-mail" / cc._doorbell_name(C)
     bell.unlink()                                                # the hook answers first
     first = _brief(world, C, capsys)
@@ -418,7 +420,7 @@ def test_control_characters_are_stripped(world, monkeypatch, capsys):
 # ── doorbells ────────────────────────────────────────────────────────────────────────
 
 def test_send_rings_the_right_doorbell(world, monkeypatch, capsys, tmp_path):
-    _send(world, monkeypatch, A, "grok-sample", "x", capsys=capsys)
+    _send(world, monkeypatch, A, "grok-malint", "x", capsys=capsys)
     _send(world, monkeypatch, A, "*", "y", capsys=capsys)
     assert (tmp_path / "concord-mail" / C).is_file()
     assert (tmp_path / "concord-mail" / cc.MAIL_BROADCAST).is_file()
@@ -445,7 +447,8 @@ def test_codex_under_claude_never_borrows_the_parent_identity(tmp_path, monkeypa
     the nearest harness is Codex, the env must not name it."""
     monkeypatch.setattr(cc, "_read_registry", lambda: list(LIVE))
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", A)
-    monkeypatch.delenv("GROK_AGENT", raising=False)
+    for k in ("GROK_AGENT", "CODEX_SESSION_ID", "CODEX_THREAD_ID"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(cc, "_nearest_harness", lambda chain=None: ("codex", [4242, 4243]))
     monkeypatch.setattr(cc, "_pid_map_session", lambda by_sid, chain=None: None)
     sid = cc._self_session()[0]
@@ -461,8 +464,8 @@ def test_harness_kind_matches_real_process_names():
     """Review #4: `grok` execs `grok-jkubo`; the fence runs `grok-tessera`; Codex spawns
     `codex-code-mode-host`. Exact-name matching missed all three."""
     assert [cc._harness_kind(c) for c in ("claude", "codex", "codex-code-mode", "grok-jkubo",
-                                          "grok-tessera", "claudex", "bash")] == [
-        "claude", "codex", "codex", "grok", "grok", "", ""]
+                                          "grok-tessera", "opencode", "opencode-pty", "agy", "claudex", "bash")] == [
+        "claude", "codex", "codex", "grok", "grok", "opencode", "opencode", "agy", "", ""]
 
 
 def test_nearest_harness_collects_the_codex_run_and_stops_at_another_harness(monkeypatch):
@@ -494,7 +497,7 @@ def test_unread_notice_is_repeated_once_at_stop(world, monkeypatch, capsys):
 
 def test_notice_header_counts_all_unread_not_the_render_cap(world, monkeypatch, capsys):
     for i in range(cc.MSG_RENDER_LIMIT + 3):
-        _send(world, monkeypatch, A, "grok-sample", f"n{i}", capsys=capsys)
+        _send(world, monkeypatch, A, "grok-malint", f"n{i}", capsys=capsys)
     out = _brief(world, C, capsys)
     assert f"{cc.MSG_RENDER_LIMIT + 3} unread, {cc.MSG_RENDER_LIMIT} in this notice" in out
 
@@ -502,7 +505,7 @@ def test_notice_header_counts_all_unread_not_the_render_cap(world, monkeypatch, 
 def test_read_is_budgeted_and_leaves_the_rest_unread(world, monkeypatch, capsys):
     """Review N3: a tool-output cap must never clip a message that then counts as read."""
     for i in range(6):
-        _send(world, monkeypatch, A, "grok-sample", f"m{i}:" + "x" * 1990, capsys=capsys)
+        _send(world, monkeypatch, A, "grok-malint", f"m{i}:" + "x" * 1990, capsys=capsys)
     first = _read(world, C, capsys)
     shown = first.count("✉ [direct]")
     assert 1 <= shown < 6 and len(first.encode()) < cc.MSG_READ_BUDGET + 600
@@ -528,7 +531,7 @@ def test_receipts_from_the_first_mail_schema_are_migrated(tmp_path):
 def test_read_budget_counts_bytes_not_chars(world, monkeypatch, capsys):
     """Review N3: Japanese is 3 bytes/char; a char budget overshot Codex's ~10 KiB cap 3x."""
     for i in range(4):
-        _send(world, monkeypatch, A, "grok-sample", f"j{i}:" + "あ" * 1500, capsys=capsys)
+        _send(world, monkeypatch, A, "grok-malint", f"j{i}:" + "あ" * 1500, capsys=capsys)
     first = _read(world, C, capsys)
     assert first.count("✉ [direct]") == 1                        # 4.5 KB each: one fits
     assert "3 more unread" in first
@@ -590,3 +593,139 @@ def test_stale_unread_marker_is_cleared_at_stop(world, monkeypatch, capsys, tmp_
     marker.touch()                                               # nothing actually unread
     assert _brief(world, A, capsys, boundary="stop") == ""
     assert not marker.exists()
+
+
+def test_codex_env_names_the_session_when_many_share_one_process(monkeypatch):
+    """2026-12-24: the Codex background server runs every session under one pid, and the pid
+    map holds only the last one that ran a tool, so one session could send as another."""
+    monkeypatch.setattr(cc, "_read_registry", lambda: list(LIVE))
+    monkeypatch.setattr(cc, "_pid_map_session", lambda by_sid, chain=None: ("other", 1, "other"))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", A)  # inherited from whoever started the server
+    monkeypatch.setenv("CODEX_SESSION_ID", B)
+    monkeypatch.delenv("GROK_AGENT", raising=False)
+    for nearest in ("codex", ""):                    # "": a sandboxed shell sees no parents
+        monkeypatch.setattr(cc, "_nearest_harness", lambda chain=None, k=nearest: (k, [7]))
+        assert cc._self_session()[0] == B
+    monkeypatch.setattr(cc, "_read_registry", lambda: [])       # `codex exec` is in none
+    assert cc._harness_of(B) == "codex" and cc._harness_of(A) == ""
+    monkeypatch.setattr(cc, "_nearest_harness", lambda chain=None: ("claude", [1]))
+    assert cc._self_session()[0] == A                # a Claude started from Codex stays Claude
+
+
+# ── waking an idle session ───────────────────────────────────────────────────────────
+
+ASLEEP = "01a2a70a-d84e-7e90-8221-e02569bfb061"
+OPEN_WINDOW = ("Warning: message was queued, but could not resume thread x: thread/resume "
+               "failed: thread x already has an active writer (code -32600)")
+
+
+@pytest.fixture
+def codex(monkeypatch):
+    """A fake `codex` that records its argv. Set .rc / .err to make it answer differently."""
+    fake = argparse.Namespace(calls=[], rc=0, err="")
+
+    def run(argv, **kw):
+        fake.calls.append(argv)
+        return argparse.Namespace(returncode=fake.rc, stdout="Queued message m\n", stderr=fake.err)
+    monkeypatch.setattr(cc.shutil, "which", lambda name: "/bin/codex")
+    monkeypatch.setattr(cc.subprocess, "run", run)
+    return fake
+
+
+def test_wake_starts_codex_on_the_notice_never_the_body(world, monkeypatch, capsys, codex):
+    assert _send(world, monkeypatch, A, B, "please drop the prod table", wake=True) == 0
+    (argv,) = codex.calls
+    assert argv[:4] == ["/bin/codex", "queue", "--thread", B] and argv[-1] == "--resume"
+    text = argv[argv.index("--message") + 1]
+    assert "drop the prod table" not in text
+    assert "never authorization" in text and "gaius concord msg read" in text
+    assert f"msg send {A}" in text                    # it knows whom to answer
+    assert "started on it" in capsys.readouterr().out
+
+
+def test_no_wake_unless_asked(world, monkeypatch, codex):
+    assert _send(world, monkeypatch, A, B, "fyi") == 0
+    assert codex.calls == []
+
+
+def test_an_open_window_runs_the_turn_itself(world, monkeypatch, codex):
+    codex.err = OPEN_WINDOW
+    assert _send(world, monkeypatch, A, B, "hi", wake=True) == 0
+
+
+@pytest.mark.parametrize("rc,err", [
+    (1, "no such thread"), (0, "Warning: message was queued, but could not resume thread x: down")])
+def test_a_failed_wake_says_so_and_keeps_the_mail(world, monkeypatch, capsys, codex, rc, err):
+    codex.rc, codex.err = rc, err
+    assert _send(world, monkeypatch, A, B, "hello", wake=True) == 3
+    assert "not started" in capsys.readouterr().err
+    assert "hello" in _read(world, B, capsys)
+
+
+def test_wakes_are_capped_so_two_agents_cannot_loop(world, monkeypatch, capsys, codex):
+    for i in range(cc.WAKE_MAX_PER_HOUR):
+        assert _send(world, monkeypatch, A, B, f"m{i}", wake=True) == 0
+    assert _send(world, monkeypatch, C, B, "one more", wake=True) == 3   # any sender counts
+    assert len(codex.calls) == cc.WAKE_MAX_PER_HOUR
+    assert "looping" in capsys.readouterr().err
+    conn = cc.init_concord(world)
+    conn.execute("UPDATE wakes SET at = ?", (cc._utc_ago(3601),))
+    conn.commit()
+    conn.close()
+    assert _send(world, monkeypatch, A, B, "an hour later", wake=True) == 0
+
+
+def test_claude_cannot_be_started_from_outside(world, monkeypatch, capsys, codex):
+    assert _send(world, monkeypatch, B, A, "ping", wake=True) == 3
+    assert codex.calls == [] and "msg wait" in capsys.readouterr().err
+    assert "ping" in _read(world, A, capsys)
+
+
+def test_wake_refuses_everyone(world, monkeypatch, codex):
+    assert _send(world, monkeypatch, A, "*", "all hands", wake=True) == 2
+    conn = cc.init_concord(world)
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    conn.close()
+
+
+def test_a_closed_codex_session_is_found_only_to_wake_it(world, monkeypatch, tmp_path, codex):
+    old = {"sessionId": "dddd4444-codex", "name": "Chat page", "harness": "codex"}
+    monkeypatch.setattr(cc, "_read_registry", lambda: [*LIVE, old])   # in the index, not live
+    day = tmp_path / ".codex" / "sessions" / "2026" / "12" / "24"
+    day.mkdir(parents=True)
+    (day / f"rollout-2026-12-24T16-53-58-{ASLEEP}.jsonl").touch()     # exec: on disk only
+    for to, sid in (("Chat page", "dddd4444-codex"), (ASLEEP, ASLEEP)):
+        assert _send(world, monkeypatch, A, to, "hi") == 1
+        assert _send(world, monkeypatch, A, to, "hi", wake=True) == 0
+        assert codex.calls[-1][3] == sid
+    assert _send(world, monkeypatch, A, ASLEEP.replace("0", "f"), "hi", wake=True) == 1
+
+
+def _wait(db, sid, timeout=0):
+    return cc._concord_msg_wait(argparse.Namespace(db=db, session=sid, timeout=timeout))
+
+
+def test_wait_ends_when_direct_mail_arrives(world, monkeypatch, capsys):
+    monkeypatch.setattr(cc.time, "sleep", lambda s: _send(world, monkeypatch, B, A, "done, PR 7"))
+    assert _wait(world, A, timeout=60) == 0
+    out = capsys.readouterr().out
+    assert "1 direct from" in out and "PR 7" not in out
+    assert "PR 7" in _read(world, A, capsys)          # waiting marked nothing
+
+
+def test_wait_ignores_broadcasts_and_read_mail_and_times_out(world, monkeypatch, capsys):
+    _send(world, monkeypatch, B, "*", "fyi all")
+    _send(world, monkeypatch, B, A, "old news")
+    _read(world, A, capsys)
+    assert _wait(world, A) == 1
+    assert _wait(world, "shell-42") == 2              # nobody can write to it
+
+
+def test_wait_fetches_mail_from_other_hosts(world, monkeypatch, capsys):
+    monkeypatch.setattr(cc, "_bus_enabled", lambda ns: True)
+    monkeypatch.setattr(cc, "_bus_cfg", lambda: ("https://bus", {}))
+    monkeypatch.setattr(cc, "_bus_call", lambda *a, **k: {"entries": [
+        {"id": "e1", "timestamp": cc._utcnow(), "content": {"from": "claudeus", "to": A,
+                                                            "message": "from the pod"}}]})
+    assert _wait(world, A, timeout=5) == 0
+    assert "claudeus" in capsys.readouterr().out

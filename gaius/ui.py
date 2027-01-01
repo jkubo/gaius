@@ -68,10 +68,10 @@ KNOWN_SETTINGS: list[dict] = [
         "label": "Control plane",
         "help": (
             "Which CLI runs the tessera manager; it sets the seat defaults "
-            "that the controller stamps on issue/dispatch/vote "
+            "(claudeus/grokus/codexus) that tessera stamps on issue/dispatch/vote "
             "rows and the session-id env the manager reads "
             "(CLAUDE_CODE_SESSION_ID, GROK_SESSION_ID, or CODEX_THREAD_ID). "
-            "Per-invocation override: TESSERA_CONTROL_PLANE. The delegation author "
+            "Per-invocation override: TESSERA_CONTROL_PLANE. The baton author "
             "(gaius spin) also follows it."
         ),
     },
@@ -112,14 +112,14 @@ KNOWN_SETTINGS: list[dict] = [
         "key": "minting.default_ttl_hours",
         "type": "number",
         "min": 0.25,
-        "max": 24,
+        "max": 168,
         "step": 0.25,
-        "default": 8,
+        "default": 72,
         "group": "Tessera minting",
         "label": "Default TTL (hours)",
         "help": (
             "TTL used when grant request has no --ttl. tessera hard-caps every "
-            "grant at 24h in code; this can only lower it."
+            "grant at 168h including renewals."
         ),
     },
     {
@@ -535,11 +535,16 @@ def _custom_model_names() -> list[str]:
 _logged_catalog_problems: set[str] = set()
 
 
-def _adapter_binary(worker: str) -> str | None:
-    """The executable the registered adapter would run, or None when it has none."""
+def _adapter(worker: str):
+    """The adapter class tessera registers for one worker, or None."""
     mod = _load_harness_mod()
     adapters = getattr(mod, "_ADAPTERS", None) if mod is not None else None
-    cls = adapters.get(worker) if isinstance(adapters, dict) else None
+    return adapters.get(worker) if isinstance(adapters, dict) else None
+
+
+def _adapter_binary(worker: str) -> str | None:
+    """The executable the registered adapter would run, or None when it has none."""
+    cls = _adapter(worker)
     if cls is None:
         return None
     try:
@@ -549,7 +554,13 @@ def _adapter_binary(worker: str) -> str | None:
 
 
 def _catalog(worker: str) -> model_catalog.Catalog:
-    """The vendor's current models for one worker. A problem is logged once per distinct text."""
+    """The models for one worker: the only ones tessera lets it run, or what its vendor offers now.
+    A problem is logged once per distinct text."""
+    only = getattr(_adapter(worker), "only_models", None)
+    if only:
+        return model_catalog.Catalog(
+            tuple(model_catalog.Model(value, label, "our own server", ()) for value, label in only.items()),
+            source="table in tessera, the only ones this worker may run")
     binary = _adapter_binary(worker) if worker == "claude" else None
     catalog = model_catalog.discover(worker, claude_binary=binary)
     if catalog.problem:

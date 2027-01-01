@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,17 +26,44 @@ import gaius._core as _core
 # imports from gaius._core (shared hub) — circular-by-design, see ARCHITECTURE.md
 from gaius._core import GREEN, YELLOW, RED, BOLD, RESET, HAS_YAML
 
+def _worktree_view(path):
+    """`path`, or its counterpart in the linked worktree this process runs in.
+
+    The registry names files in the shared checkout (for example, ~/project/AGENTS.md). A commit hook
+    runs this check from whatever worktree is committing, so it judged the shared copy: a stale
+    line there blocked the very commit that corrected it.
+    """
+    def git(cwd):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # set inside a hook
+        r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute",
+                            "--show-toplevel", "--git-common-dir"],
+                           capture_output=True, text=True, env=env)
+        return r.stdout.splitlines() if r.returncode == 0 else [None, None]
+    if not path.parent.is_dir():
+        return path
+    try:
+        (here, here_repo), (there, there_repo) = git(Path.cwd()), git(path.parent)
+        if here and here_repo == there_repo and here != there:
+            return Path(here) / path.resolve().relative_to(there)
+    except (OSError, ValueError):
+        pass
+    return path
+
+
 def _drift_live(parsed):
     """Validate memory-file claims against LIVE cluster state.
 
     Companion to cmd_drift (which does config-file <-> doc-file matching). Reads a
     live-claims.yaml registry: each claim names a memory file + a regex anchor
     (asserted value = first capture group), a shell probe (live value), and a
-    comparator. Three outcomes per claim:
+    comparator. Four outcomes per claim:
       OK          - asserted matches live.
       STALE       - asserted != live  -> reported, exit 1, --post-council alerts.
-      UNCHECKABLE - probe failed or anchor not found -> never alerts (a flaky
-                    kubectl must not page); reported in its own bucket.
+      ORPHAN      - the anchor text is gone, so the claim checks nothing any more
+                    -> same as STALE. It used to count as uncheckable, and a
+                    registry whose five anchors had all moved stayed green.
+      UNCHECKABLE - probe failed -> never alerts (a flaky kubectl must not page);
+                    reported in its own bucket.
 
     Probes run through the registry's 'probe_prefix' (e.g. an ssh-to-genesis
     wrapper); the probe string is shell-quoted so pipes/jsonpath run intact on
@@ -119,13 +147,13 @@ def _drift_live(parsed):
                 return False
         return a == l   # default: eq
 
-    ok, stale, uncheck = [], [], []
+    ok, stale, orphan, uncheck = [], [], [], []
     for c in claims:
         cid = c.get("id", "?")
         fil = c.get("file", "")
         asserted, lineno = _asserted(fil, c.get("pattern", ""))
         if asserted is None:
-            uncheck.append((cid, f"anchor not found in {fil}"))
+            orphan.append((cid, f"anchor not found in {fil}"))
             continue
         live, err = _probe(c.get("probe", ""))
         if live is None:
@@ -142,11 +170,14 @@ def _drift_live(parsed):
             print(f"  {GREEN}OK{RESET}    {cid}: memory={a!r} == live={l!r}")
     for cid, msg in uncheck:
         print(f"  {YELLOW}SKIP{RESET}  {cid}: {msg} [uncheckable — not counted]")
+    for cid, msg in orphan:
+        print(f"  {RED}ORPHAN{RESET} {cid}: {msg} [repoint or delete this claim]")
     for cid, fil, lineno, a, l, op in stale:
         print(f"  {RED}STALE{RESET} {cid}: {fil}:{lineno} asserts {a!r} but live is {l!r} [{op}]")
-    print(f"\n  {len(ok)} ok | {RED}{len(stale)} STALE{RESET} | {len(uncheck)} uncheckable\n")
+    print(f"\n  {len(ok)} ok | {RED}{len(stale)} STALE{RESET} | "
+          f"{len(orphan)} orphan | {len(uncheck)} uncheckable\n")
 
-    if parsed.post_council and stale:
+    if parsed.post_council and (stale or orphan):
         cfg_council = _core._gaius_cfg.get("council", {})
         base_url = cfg_council.get("base_url", "").rstrip("/")
         api_key = cfg_council.get("api_key", "")
@@ -157,11 +188,12 @@ def _drift_live(parsed):
         if base_url and api_key:
             items = [f"{cid}: {fil} asserts {a!r} but live is {l!r}"
                      for cid, fil, _, a, l, _ in stale]
+            items += [f"{cid}: {msg}" for cid, msg in orphan]
             payload = json.dumps({
                 "type": "alert", "channel": "alerts", "agents": [poster],
                 "content": {
                     "title": "gaius live-claim drift (memory vs cluster)",
-                    "stale_count": len(stale), "items": items,
+                    "stale_count": len(stale), "orphan_count": len(orphan), "items": items,
                     "source": "gaius drift --live --post-council (nightly)",
                 },
             }).encode()
@@ -171,14 +203,14 @@ def _drift_live(parsed):
                 method="POST")
             try:
                 urllib.request.urlopen(req, timeout=10)
-                print(f"[drift --live] Posted {len(stale)} stale claim(s) to council alerts.")
+                print(f"[drift --live] Posted {len(items)} stale or orphaned claim(s) to council alerts.")
             except urllib.error.HTTPError as e:
                 print(f"[drift --live] WARNING: council POST failed: {e.code}", file=sys.stderr)
         else:
             print("[drift --live] --post-council: council.base_url/api_key not set in ~/.gaius/config.yaml",
                   file=sys.stderr)
 
-    sys.exit(1 if stale else 0)
+    sys.exit(1 if stale or orphan else 0)
 
 
 def cmd_drift(args):
@@ -247,7 +279,7 @@ def cmd_drift(args):
     # --- Helper: extract first non-empty capture group from a file ---
     def _extract_value(filepath: str, pattern: str) -> tuple[str | None, int | None, str | None]:
         """Return (value, line_number, matched_line) or (None, None, None) if not found."""
-        p = Path(filepath).expanduser()
+        p = _worktree_view(Path(filepath).expanduser())
         if not p.exists():
             return None, None, None
         try:
@@ -383,7 +415,12 @@ def cmd_drift(args):
             print(f"\n{' | '.join(summary_parts)}\n")
 
     # --- Post to council if requested and drift found ---
-    if parsed.post_council and drift_count > 0:
+    # A pattern that matches nothing checks nothing, so it is posted too. It stays out of the exit
+    # code: the ansible commit hook runs this, and a doc trim must not block commits there.
+    dead = [f"{r['key']}: {r['message']}" for r in results if r.get("message")]
+    dead += [f"{r['key']}: no longer found in {c['file']} (repoint or drop the check)"
+             for r in results for c in r.get("checks", []) if c["status"] == "not_found"]
+    if parsed.post_council and (drift_count > 0 or dead):
         cfg_council = _core._gaius_cfg.get("council", {})
         base_url = cfg_council.get("base_url", "").rstrip("/")
         api_key = cfg_council.get("api_key", "")
@@ -396,7 +433,7 @@ def cmd_drift(args):
                     for c in r.get("checks", []) if c["status"] == "drift"
                 )
                 for r in results if r.get("status") == "drift"
-            ]
+            ] + dead
             payload = json.dumps({
                 "type": "alert",
                 "channel": "alerts",
@@ -404,6 +441,7 @@ def cmd_drift(args):
                 "content": {
                     "title": "gaius drift detected",
                     "drift_count": drift_count,
+                    "dead_check_count": len(dead),
                     "items": drift_items,
                     "source": "gaius drift --post-council (nightly)",
                 },
@@ -416,7 +454,7 @@ def cmd_drift(args):
             )
             try:
                 urllib.request.urlopen(req, timeout=10)
-                print(f"[drift] Posted {drift_count} drift(s) to council alerts.")
+                print(f"[drift] Posted {len(drift_items)} drift(s) or dead check(s) to council alerts.")
             except urllib.error.HTTPError as e:
                 print(f"[drift] WARNING: council POST failed: {e.code}", file=sys.stderr)
         else:

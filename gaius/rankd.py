@@ -14,11 +14,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from gaius.context_policy import FILTERS, LIMITS, PromptPolicy, depth
+
 _MAX_BYTES = 128 * 1024
 _SIGNALS = {"tfidf", "bm25", "cosine", "blend", "phrase", "entity",
             "freshness", "kind", "quality", "review", "domain", "support", "cap_factor"}
 _COUNTS = {"pool", "eligible", "below_floor", "no_cosine", "zero_score", "low_priority",
-           "policy_filtered", "over_budget", "metadata_filtered", "duplicate", "session_dedup"}
+           "policy_filtered", "over_budget", "metadata_filtered", "duplicate", "session_dedup", *FILTERS}
 
 
 def _path():
@@ -80,7 +82,8 @@ def _request(message):
 def _code():
     from gaius import landscape as rank
     h = hashlib.sha256()
-    for name in ("landscape", "evidence", "facts", "scoring", "snapshot", "extract", "rankd", "_core"):
+    for name in ("landscape", "context_policy", "prompt_scope", "evidence", "facts", "scoring", "snapshot",
+                 "extract", "rankd", "_core"):
         h.update(Path(__file__).with_name(name + ".py").read_bytes())
     h.update(repr((rank.INJECT_MIN_PRIORITY, rank.CROSS_AGENT_MULTIPLIER,
                    rank._EMBED_DIM, rank.HAS_SQLITE_VEC, sys.version_info[:3])).encode())
@@ -101,12 +104,15 @@ def _validate(request):
     from gaius.landscape import _EMBED_DIM, has_credential
     opts, vec = request["options"], request["vector"]
     if (not isinstance(opts, dict)
-            or set(opts) != {"task", "seen", "budget", "cap", "limit", "policy"}
+            or set(opts) - {"context_policy"} != {"task", "seen", "budget", "cap", "limit", "policy"}
+            or opts.get("context_policy", "classic") not in tuple(LIMITS)
             or not isinstance(opts["task"], str) or len(opts["task"]) > 4096
             or has_credential(opts["task"])
             or type(opts["budget"]) is not int or opts["budget"] < 0
-            or type(opts["limit"]) is not int or not 1 <= opts["limit"] <= 8
+            or type(opts["limit"]) is not int
+            or not 1 <= opts["limit"] <= depth(opts.get("context_policy", "classic"), opts["task"])[0]
             or opts["policy"] not in ("standard", "uncontested", "checked")
+            or (opts.get("context_policy", "classic") != "classic" and opts["policy"] == "standard")
             or (opts["cap"] is not None and not _number(opts["cap"]))
             or not isinstance(opts["seen"], list) or len(opts["seen"]) > 512
             or not all(re.fullmatch(r"corpus:[a-f0-9]{16}", k) for k in opts["seen"])
@@ -138,7 +144,9 @@ def _restore(conn, reply, opts):
                                  _fact_text, estimate_tokens, evidence_label)
     rows = reply["rows"]
     counts = reply["counts"]
-    if (not isinstance(rows, list) or len(rows) > opts["limit"]
+    name = opts.get("context_policy", "classic")
+    prompt = PromptPolicy(name, opts["task"]) if name != "classic" else None
+    if (not isinstance(rows, list) or len(rows) > min(opts["limit"], prompt.scope.limit if prompt else LIMITS[name])
             or not isinstance(counts, dict) or not counts.keys() <= _COUNTS
             or not all(type(n) is int and n >= 0 for n in [*counts.values(), reply["screened"]])):
         raise ValueError("invalid report")
@@ -162,11 +170,21 @@ def _restore(conn, reply, opts):
                 or below_semantic_floor(signals["cosine"])
                 or any(not _number(v) for k, v in signals.items() if k != "cosine" or v is not None)):
             raise ValueError("inconsistent cached row")
+        strength = None
+        if prompt:
+            strength = prompt.assess(entry["fact"], signals["cosine"], now)
+            if not prompt.admits_slot(strength, r["priority"], entry["fact"]["fact_text"]):
+                raise ValueError("inconsistent context selection")
         result.append(dict(entry=entry, text=text, evidence=evidence_label(entry["fact"], now),
-                           tokens=tokens, score=r["score"], priority=r["priority"],
+                           tokens=tokens, score=r["score"], priority=r["priority"], strength=strength,
                            signals=signals, in_bootstrap=False))
         seen.add(key)
         budget -= tokens
+    if prompt and prompt.scope.controls and result:
+        repeats = counts.get("session_dedup", 0)
+        if (len(result) + repeats != len(prompt.scope.controls)
+                or repeats > len(opts["seen"]) or len(result) + repeats > opts["limit"]):
+            raise ValueError("incomplete cached controls")
     return result
 
 
@@ -250,12 +268,18 @@ def _serve(idle):
                         client, _ = server.accept()
                     except TimeoutError:
                         return
+                    # An editable install changes under a running worker, which can then
+                    # only answer "incompatible". Finish this request and leave, so the
+                    # supervisor starts the new code.
+                    replaced = _code() != code
                     with client:
                         try:
                             hits += _handle(client, cache, snap, code, hits, loads)
                             deadline = time.monotonic() + idle
                         except Exception:
                             pass  # Never log a request, even a malformed one.
+                    if replaced:
+                        return
             finally:
                 cache.close()
                 if path.exists() and path.lstat().st_ino == stamp:

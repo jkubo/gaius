@@ -21,7 +21,7 @@ Options:
                       (env: GAIUS_SESSIONS_DIR, default: ~/.claude/projects/...)
   --staging-dir DIR   Override staging output directory
                       (env: GAIUS_STAGING_DIR, default: ~/.gaius/staged)
-  --format FMT        Session format: claude, gemini, ollama (default: claude)
+  --format FMT        Session format (default: claude; see SUPPORTED_FORMATS)
 
 Commands:
   retire      Scan JSONL files and stage new compact summaries
@@ -29,14 +29,12 @@ Commands:
   harvest     Scan cold Gemini CLI sessions (.json), stage events for review
   inject      Inject ranked corpus entries into context (--budget N tokens, default 2000, --skills-budget N, --landscape DOMAIN)
   explain     Inspect a recorded corpus selection and linked hook delivery
+  actions     Search recorded tool calls; list the steps that fail or repeat
   domains     Suggest domain branches and review search balance
   monitor     Check local performance, code growth and delivery trends
   doctor      Report recent delivery, timing and evidence coverage
   rankd       Run or inspect the optional local rank worker
   search      Search active facts using a read-only connection
-  changes     Compare committed settings and find earlier mentions in local memory
-  practice    Try a recall and decision exercise from a configuration change
-  deck        Study question decks and keep their answers current with the source
   landscape   Run live landscape commands for a domain (cached by TTL)
   skills      List all skills with domain/trigger/gate/line-count
   index       Parse JSONL, build domain index, write deltas and corpus
@@ -47,6 +45,7 @@ Commands:
   rescan ID   Force re-extraction for a session (ID = uuid prefix, min 4 chars)
   stats       Show extraction and corpus statistics (includes facts.db)
   quiz        Leitner HITL review over corpus facts (`--report` is read-only)
+  deck        Study question decks and keep their answers current with the source
   batch         Show unreviewed summaries by section (bulk scan mode)
 """
 
@@ -86,13 +85,41 @@ _GAIUS_CONFIG_FILE = Path(os.environ.get(
     Path.home() / ".gaius" / "config.yaml"
 ))
 
+_gaius_cfg_error = ""    # why the file counts as empty although it is there, for who must not guess
+
+def _key_twice(pairs, path: str = "") -> str:
+    """The first key that a YAML mapping has more than once, with its path. YAML would take the last
+    one and say nothing."""
+    names = [key.value for key, _ in pairs]
+    for key, value in pairs:
+        here = f"{path}{key.value}"
+        if names.count(key.value) > 1:
+            return here
+        if isinstance(value, yaml.MappingNode) and (found := _key_twice(value.value, here + ".")):
+            return found
+    return ""
+
+
 def _load_gaius_config() -> dict:
-    if _GAIUS_CONFIG_FILE.exists() and HAS_YAML:
+    global _gaius_cfg_error
+    _gaius_cfg_error = ""
+    if _GAIUS_CONFIG_FILE.exists():
+        if not HAS_YAML:
+            _gaius_cfg_error = "cannot be read without PyYAML"
+            return {}
         try:
             with open(_GAIUS_CONFIG_FILE) as _f:
-                return yaml.safe_load(_f) or {}
-        except Exception:
-            pass
+                _text = _f.read()
+            _tree = yaml.compose(_text, Loader=yaml.SafeLoader)
+            _twice = _key_twice([kv for kv in _tree.value if kv[0].value in ("retire", "opencode")]
+                                if isinstance(_tree, yaml.MappingNode) else [])
+            if _twice:
+                _gaius_cfg_error = f"has more than one {_twice}: key"
+            return yaml.safe_load(_text) or {}
+        except Exception as _e:
+            _line = getattr(getattr(_e, "problem_mark", None), "line", None)
+            _gaius_cfg_error = "cannot be read as YAML" + (
+                f" (line {_line + 1})" if _line is not None else f" ({type(_e).__name__})")
     return {}
 
 _gaius_cfg = _load_gaius_config()
@@ -206,6 +233,7 @@ EXTRA_SESSIONS_DIR: "Path | None" = (
 _DEFAULT_FORMAT_BY_AGENT: dict = {
     # "pentagi" is a known open-source agent framework; its format is included as a default.
     "pentagi": "pentagi",
+    "agy": "agy",
 }
 
 # Model identity for each format — used by parsers and stats.
@@ -216,6 +244,8 @@ MODEL_INFO: dict = {
     "ollama":  {"family": "ollama",  "default_version": "unknown"},
     "grok":    {"family": "grok",    "default_version": "grok-composer-2.5"},
     "codex":   {"family": "codex",   "default_version": "unknown"},
+    "opencode": {"family": "opencode", "default_version": "unknown"},  # each message names its model
+    "agy":      {"family": "gemini",   "default_version": "unknown"},  # each response names its model
 }
 FORMAT_BY_AGENT: dict = {
     **_DEFAULT_FORMAT_BY_AGENT,
@@ -234,12 +264,14 @@ FORMAT_BY_AGENT: dict = {
 #     mapping:
 #       my-claude-agent: operator
 #       my-gemini-agent: researcher
-# Gap 48: peer coding agents (Grok CLI / Codex CLI) are self-principals so their
+# Gap 48: peer coding agents (Grok, Codex, OpenCode, agy) are self-principals so their
 # facts do not collapse into the shared "operator" bucket by default. Claude and
 # Gemini stay on the operator default unless config overrides.
 _DEFAULT_PRINCIPAL_BY_AGENT: dict = {
     "grok": "grok",
     "codex": "codex",
+    "opencode": "opencode",
+    "agy": "agy",
 }
 PRINCIPAL_BY_AGENT: dict = {
     **_DEFAULT_PRINCIPAL_BY_AGENT,
@@ -544,10 +576,12 @@ CODEX_SKILL_SHIMS_DIR = SKILLS_DIR.parent / "skills-codex"
 def cmd_init(args):
     """Guided first-run setup: create ~/.gaius/config.yaml and memory directories."""
     import shutil
+    from gaius.harness_names import HARNESSES
 
+    init_backends = (*HARNESSES, "gemini", "vllm")
     parser = argparse.ArgumentParser(prog="gaius init")
     parser.add_argument("--backend", type=str, default=None,
-                        choices=["claude", "gemini", "vllm"],
+                        choices=list(init_backends),
                         help="Agent backend to configure (skips the interactive backend prompt)")
     parser.add_argument("--yes", action="store_true",
                         help="Accept the default answer for every prompt (non-interactive setup)")
@@ -584,11 +618,17 @@ def cmd_init(args):
         if not parsed.yes:
             print("\nChoose your AI coding agent backend:")
             print("  1) claude   — Claude Code (JSONL sessions in ~/.claude/projects/)")
-            print("  2) gemini   — Gemini CLI (JSON sessions in ~/.gemini/tmp/)")
-            print("  3) vllm     — vLLM-served models (Gemma, Nemotron, etc. — requires chat TUI that writes JSONL)")
+            print("  2) codex    — Codex CLI (rollout JSONLs in ~/.codex/sessions/)")
+            print("  3) grok     — Grok CLI (sessions in ~/.grok/sessions/)")
+            print("  4) opencode — OpenCode (SQLite store in ~/.local/share/opencode/)")
+            print("  5) agy      — agy / Antigravity CLI (sessions in ~/.gemini/antigravity-cli/)")
+            print("  6) gemini   — Legacy Gemini CLI (JSON sessions in ~/.gemini/tmp/)")
+            print("  7) vllm     — vLLM-served models (requires chat TUI that writes JSONL)")
         backend_choice = ask("\nBackend [1]: ") or "1"
-        backend_map = {"1": "claude", "2": "gemini", "3": "vllm",
-                       "claude": "claude", "gemini": "gemini", "vllm": "vllm"}
+        backend_map = {
+            **{str(i): name for i, name in enumerate(init_backends, 1)},
+            **{name: name for name in init_backends},
+        }
         backend = backend_map.get(backend_choice, "claude")
 
     # Choose preset
@@ -612,9 +652,13 @@ def cmd_init(args):
 
     # Sessions dir (backend-specific default)
     sessions_defaults = {
-        "claude": str(Path.home() / ".claude" / "projects"),
-        "gemini": str(Path.home() / ".gemini" / "tmp"),
-        "vllm":   str(Path.home() / ".gaius" / "sessions"),
+        "claude":   str(Path.home() / ".claude" / "projects"),
+        "codex":    str(Path.home() / ".codex" / "sessions"),
+        "grok":     str(Path.home() / ".grok" / "sessions"),
+        "opencode": str(Path.home() / ".local" / "share" / "opencode"),
+        "agy":      str(Path.home() / ".gemini" / "antigravity-cli"),
+        "gemini":   str(Path.home() / ".gemini" / "tmp"),
+        "vllm":     str(Path.home() / ".gaius" / "sessions"),
     }
     default_sessions = sessions_defaults[backend]
     sessions_input = ask(f"\nSessions directory [{default_sessions}]: ")
@@ -669,11 +713,20 @@ def cmd_init(args):
         print(f"✓  Gemini system prompt: {gemini_prompt}")
         print("   Add to .gemini/config.yaml: system_prompt_file: ~/.gaius/skill-prompt.md")
 
-    # Write backend to config
+    # Write backend (and explicit empty exclude_dirs for opt-in harnesses) to config
     with open(config_path) as f:
         content = f.read()
+    changed = False
     if "backend:" not in content:
         content = f"backend: {backend}\n" + content
+        changed = True
+    if backend in ("opencode", "agy") and "exclude_dirs:" not in content:
+        content = (
+            content.rstrip()
+            + f"\n\nretire:\n  exclude_dirs:\n    {backend}: []  # list folders to keep out of facts and hooks\n"
+        )
+        changed = True
+    if changed:
         with open(config_path, "w") as f:
             f.write(content)
 
@@ -695,6 +748,12 @@ def cmd_init(args):
     if backend == "claude":
         print("To add the MCP server to Claude Code:")
         print("  claude mcp add gaius -- python3 -m gaius.mcp_server")
+        print()
+    elif backend in ("codex", "grok", "opencode", "agy"):
+        print(f"To wire automatic context for {backend}, run:")
+        print(f"  gaius-hook --help         # supports --harness {backend}")
+        if backend == "opencode":
+            print("  # Configure opencode.memory_servers before sending memory to remote model servers.")
         print()
     print(f"Edit {config_path} to customize entity patterns and principal mappings.")
 
@@ -871,7 +930,9 @@ from gaius.retire import (  # noqa: E402,F401  re-export (retire split 2026-08-1
     cmd_index, process_session, write_domain_deltas, write_procedure_deltas,
     archive_session, cmd_harvest,
     _retire_event_sessions, cmd_pentagi_retire, cmd_ollama_retire,
-    cmd_grok_retire, cmd_codex_retire,
+    cmd_grok_retire, cmd_codex_retire, cmd_opencode_retire, cmd_agy_retire,
+    cmd_agy_scope,
+    cmd_opencode_scope,
 )
 from gaius.skills import (  # noqa: E402,F401  re-export (skills split 2026-08-13)
     SKILL_STALE_DAYS, SKILL_PATH_WEIGHT, get_skill_git_date, load_skills,
@@ -900,8 +961,12 @@ from gaius.parsers import (  # noqa: E402
     _grok_operator_query,
     parse_grok_events,
     parse_codex_events,
+    parse_opencode_events,
+    parse_agy_events,
     _discover_grok_sessions,
     _discover_codex_sessions,
+    _discover_opencode_sessions,
+    _discover_agy_sessions,
     PEER_AGENT_MIN_RESPONSE,
     _CODEX_CONTEXT_MARKERS,
 )
@@ -1106,6 +1171,7 @@ from gaius.doctor import cmd_doctor  # noqa: E402
 from gaius.search import cmd_search  # noqa: E402
 
 
+from gaius.actions import cmd_actions  # noqa: E402
 from gaius.traces import cmd_explain  # noqa: E402
 from gaius.rankd import cmd_rankd  # noqa: E402
 
@@ -1115,8 +1181,8 @@ def cmd_monitor(args):
     return run(args)
 
 
-def cmd_domains(args):
-    from gaius.domain_advice import cmd_domains as run
+def cmd_deck(args):
+    from gaius.decks import run
     return run(args)
 
 
@@ -1130,18 +1196,18 @@ def cmd_practice(args):
     return run("practice", args)
 
 
-def cmd_deck(args):
-    from gaius.decks import run
+def cmd_domains(args):
+    from gaius.domain_advice import cmd_domains as run
     return run(args)
 
 
 COMMANDS = {
-    "changes":    cmd_changes,
-    "practice":   cmd_practice,
-    "deck":       cmd_deck,
     "monitor":    cmd_monitor,
     "domains":    cmd_domains,
     "explain":    cmd_explain,
+    "actions":    cmd_actions,
+    "changes":    cmd_changes,
+    "practice":   cmd_practice,
     "rankd":      cmd_rankd,
     "doctor":     cmd_doctor,
     "search":     cmd_search,
@@ -1161,6 +1227,7 @@ COMMANDS = {
     "defer":      cmd_defer,
     "agent-review": cmd_agent_review,
     "quiz":       cmd_quiz,
+    "deck":       cmd_deck,
     "memorybench": cmd_memorybench,
     "rescan":     cmd_rescan,
     "stats":      cmd_stats,
@@ -1178,6 +1245,10 @@ COMMANDS = {
     "ollama-retire":   cmd_ollama_retire,
     "grok-retire":     cmd_grok_retire,
     "codex-retire":    cmd_codex_retire,
+    "opencode-retire": cmd_opencode_retire,
+    "agy-retire":      cmd_agy_retire,
+    "opencode-scope": cmd_opencode_scope,
+    "agy-scope": cmd_agy_scope,
     "skills":          cmd_skills,
     "commands":        cmd_commands,
     "landscape":       cmd_landscape,
@@ -1208,7 +1279,7 @@ COMMANDS = {
 }
 
 
-SUPPORTED_FORMATS = {"claude", "gemini", "ollama", "vllm", "pentagi", "grok", "codex"}
+SUPPORTED_FORMATS = {"claude", "gemini", "ollama", "vllm", "pentagi", "grok", "codex", "opencode", "agy"}
 
 
 def _exit_from_handler(rc):
@@ -1272,7 +1343,7 @@ def main():
                         help="Session format (default: claude)")
     parsed = parser.parse_args(global_argv)
 
-    # Repository exercises and decks use neither session directories nor a writable corpus.
+    # Decks, change reviews and practice drills use neither session directories nor a writable corpus.
     if command in {"changes", "practice", "deck"}:
         return _exit_from_handler(COMMANDS[command](cmd_argv))
 
@@ -1297,8 +1368,7 @@ def main():
 
     # Search is read-only. Inject opens its own connection only when
     # retrieval is needed, so startup can deliver skills without a migration.
-    if command not in {"completion", "doctor", "inject", "search", "rankd", "explain",
-                       "monitor", "domains", "messages"}:
+    if command not in {"completion", "doctor", "inject", "search", "rankd", "explain", "actions", "monitor", "domains", "messages", "synthesize"}:
         init_db()
 
     _exit_from_handler(COMMANDS[command](cmd_argv))

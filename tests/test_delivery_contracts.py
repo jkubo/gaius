@@ -63,6 +63,33 @@ def test_script_delivers_even_with_unencodable_optional_session_id(adapter, monk
     assert row["session_hash"] is None and row["harness"] == "codex" and row["status"] == "ok"
 
 
+@pytest.mark.parametrize("env,expected", [
+    ({"GAIUS_HOOK_HARNESS": "codex"}, "codex"),
+    ({"CODEX_SESSION_ID": "example"}, "codex"),
+    ({"GAIUS_HOOK_HARNESS": "claude", "CODEX_THREAD_ID": "example"}, "claude"),
+])
+def test_adapter_routes_policy_and_observer_together(adapter, monkeypatch, env, expected):
+    invoke, child, db = adapter
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    invoke({"prompt": "synthetic task"})
+    assert child.call_args.kwargs["env"]["GAIUS_HOOK_HARNESS"] == delivery(db)["harness"] == expected
+
+
+def test_adaptive_overflow_omits_mined_block_and_keeps_curated_context(adapter, monkeypatch):
+    invoke, child, db = adapter
+    block = "## Memory Context\nCurated\n\n## Retrieved Corpus Notes\nfirst control\n" + "字" * 3500
+    child.return_value.stdout = block.encode()
+    monkeypatch.setenv("GAIUS_CONTEXT_POLICY", "adaptive")
+    reply = invoke({"prompt": "controls=first,second", "turn_id": "turn"})
+    text = reply["hookSpecificOutput"]["additionalContext"]
+    assert "Curated" in text and "shortened" in text and "first control" not in text
+    assert delivery(db)["clipped"]
+    monkeypatch.setenv("GAIUS_CODEX_CONTEXT_POLICY", "classic")
+    reply = invoke({"prompt": "controls=first,second", "turn_id": "next"})
+    assert "first control" in reply["hookSpecificOutput"]["additionalContext"]
+
+
 def test_full_prompt_boundary_and_clipped_delivery(adapter, monkeypatch):
     invoke, child, db = adapter
     monkeypatch.setenv("GAIUS_PROMPT_BUDGET", "2500")
@@ -82,6 +109,7 @@ def test_full_prompt_boundary_and_clipped_delivery(adapter, monkeypatch):
     row = delivery(db)
     assert kwargs["env"]["GAIUS_DELIVERY_ID"] == row["id"]
     assert kwargs["env"]["GAIUS_HOOK_ACTIVE"] == "1"
+    assert kwargs["env"]["GAIUS_HOOK_HARNESS"] == "codex"
     assert row["session_hash"] == hashlib.sha256(b"example").hexdigest()[:24]
     assert row["harness"] == "codex" and row["status"] == "ok" and row["clipped"]
     assert row["selected_units"] == 9603 and row["inline_units"] == 2

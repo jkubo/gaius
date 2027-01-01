@@ -88,7 +88,7 @@ def memory_dir(tmp_path, monkeypatch):
     conn = _core.init_db(tmp_path / "facts.db")
     gfacts.upsert_fact(conn, "networking", "seed-fact",
                        f"{TERM} is the scratch corpus seed for this test",
-                       "operator", "s1", "test")
+                       "claudeus", "s1", "test")
     conn.commit()
     conn.close()
     return tmp_path

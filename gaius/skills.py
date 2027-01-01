@@ -501,7 +501,13 @@ def cmd_commands(args):
                         help="Remove stubs whose skill file no longer exists")
     parser.add_argument("--dry-run", action="store_true",
                         help="Show what would be done without writing")
+    parser.add_argument("--check", action="store_true",
+                        help="Check ~/.gemini/config/skills against what --agy would write (writes nothing; exit 1 on drift)")
     parsed = parser.parse_args(args)
+
+    if parsed.check and not parsed.agy:
+        print("error: --check requires --agy (use `gaius commands --all --agy --check`)", file=sys.stderr)
+        return 2
 
     skills = load_skills()
     if not parsed.all:
@@ -517,6 +523,47 @@ def cmd_commands(args):
     # Soft-hide: skills with `hidden: true` frontmatter are never synced as
     # slash-command stubs (they still rank/inject via compute_skill_score).
     skills = [s for s in skills if not s.get("hidden")]
+
+    if parsed.check:
+        skill_names = {s["name"] for s in skills}
+        missing, drifted, ok = [], [], 0
+        for s in skills:
+            agy_dir = _core.AGY_SKILLS_DIR / s["name"]
+            agy_stub = agy_dir / "SKILL.md"
+            agy_content = _agy_stub_content(s)
+            if agy_dir.is_symlink() or agy_stub.is_symlink():
+                drifted.append(s["name"])
+            elif not agy_stub.exists():
+                missing.append(s["name"])
+            else:
+                try:
+                    same = agy_stub.is_file() and agy_stub.read_text() == agy_content
+                except (OSError, UnicodeDecodeError):
+                    same = False
+                if same:
+                    ok += 1
+                else:
+                    drifted.append(s["name"])
+        others = []
+        if _core.AGY_SKILLS_DIR.is_dir():
+            for d in sorted(_core.AGY_SKILLS_DIR.iterdir(), key=lambda p: p.name):
+                if d.name not in skill_names:
+                    others.append(d.name)
+        for name in missing:
+            print(f"  missing: {name}")
+        for name in drifted:
+            print(f"  differs: {name}")
+        for name in others:
+            print(f"  other: {name}")
+        parts = [f"{ok} ok"]
+        if missing:
+            parts.append(f"{RED}{len(missing)} missing{RESET}")
+        if drifted:
+            parts.append(f"{YELLOW}{len(drifted)} differs{RESET}")
+        if others:
+            parts.append(f"{len(others)} other")
+        print(" | ".join(parts))
+        return 1 if (missing or drifted) else 0
 
     _core.CLAUDE_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
     if parsed.agy:

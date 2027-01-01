@@ -7,7 +7,7 @@ their scores are directly comparable and nothing marks either as the higher
 priority — so declaration order alone decided who got the pool.
 
 Measured live 2026-08-29 on the task "tessera phantom running executor pgrep alive
-false positive": `Domain:search` (score 3.09) and `Domain:security` (2.24) were
+false positive": `Domain:finint` (score 3.09) and `Domain:security` (2.24) were
 injected while `Troubleshooting:tessera-phantom-running-is-four-bugs` (18.29) was
 dropped for want of the 435 tokens they had just spent. A noise-level match beat an
 on-point one by 6x, purely on row order.
@@ -69,7 +69,7 @@ def memory_dir(tmp_path, monkeypatch):
     # Seed one matching fact purely to reach the block under test.
     conn = _core.init_db(tmp_path / "facts.db")
     gfacts.upsert_fact(conn, "networking", "seed-fact",
-                       f"{TERM} is the scratch corpus seed", "operator", "s1", "test")
+                       f"{TERM} is the scratch corpus seed", "claudeus", "s1", "test")
     conn.commit()
     conn.close()
     return tmp_path

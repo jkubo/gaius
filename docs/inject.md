@@ -27,7 +27,8 @@ and may print its first 60 characters. Keep sensitive text out of both.
 | `--task` | — | Text for corpus, handoff and memory selection. Without a task the fact ranker starts with TF-IDF alone. |
 | `--task-stdin` | off | Read a task from stdin. Mutually exclusive with `--task`. Empty input emits nothing. |
 | `--task-skill` | — | Expand a known skill name with its description and trigger when no task was supplied. An unknown skill yields no context. |
-| `--corpus-limit N` | 8 | Allow zero through eight mined facts. Other channels remain enabled. |
+| `--corpus-limit N` | 8 | Upper bound on mined facts. Zero disables them. A client policy can lower this bound. |
+| `--context-policy` | classic for manual calls | Preview `claude`, `codex`, `opencode`, `agy` or `classic`. See [prompt policies](retrieval.md#prompt-policies). |
 | `--fact-policy` | standard | Choose `standard`, `uncontested` or `checked`. See [evidence policies](retrieval.md#evidence-policies). |
 | `--no-rank-cache` | off | Bypass the optional [rank worker](retrieval.md#optional-warm-ranking). |
 | `--domain` | — | Restrict corpus facts to one domain. A small domain may trigger bootstrap ranking. |
@@ -135,11 +136,11 @@ verify critical results separately. `--invalidate` forces a fresh run.
 
 ## Automatic injection via hooks
 
-The installed `gaius-hook` command accepts both harnesses' JSON on stdin.
-Each invocation returns one advisory JSON envelope or nothing. Check
-`gaius-hook --help` and `gaius inject --help` before enabling it. Use a CLI
-that supports `--task-stdin`. Launch the harness with the CLI on PATH.
-The plugin warns if a local CLI rejects that flag.
+The installed `gaius-hook` command accepts hook JSON on stdin for all five
+supported harnesses (`--harness {claude,codex,grok,opencode,agy}`; `--codex`
+remains an alias for `--harness codex`). Each invocation returns one advisory
+JSON envelope or nothing. Check `gaius-hook --help` and `gaius inject --help`
+before enabling it, and launch the harness with the CLI on `PATH`.
 
 ### Codex
 
@@ -153,10 +154,10 @@ context costs on every turn.
 {
   "hooks": {
     "SessionStart": [
-      {"hooks": [{"type": "command", "command": "gaius-hook SessionStart --codex", "timeout": 15}]}
+      {"hooks": [{"type": "command", "command": "gaius-hook SessionStart --harness codex", "timeout": 15}]}
     ],
     "UserPromptSubmit": [
-      {"hooks": [{"type": "command", "command": "gaius-hook UserPromptSubmit --codex", "timeout": 10}]}
+      {"hooks": [{"type": "command", "command": "gaius-hook UserPromptSubmit --harness codex", "timeout": 10}]}
     ]
   }
 }
@@ -164,8 +165,9 @@ context costs on every turn.
 
 Review new or changed hooks in `/hooks`. [Codex loads hooks from multiple
 sources](https://developers.openai.com/codex/hooks/), so registering these
-commands in a second layer can duplicate context. The `--codex` flag
-identifies the harness in local delivery metrics, including at startup.
+commands in a second layer can duplicate context. `--harness codex` (or
+`--codex`) identifies the harness in local delivery metrics and selects the
+Codex policy on prompt events. Startup keeps classic selection.
 
 ### Claude Code
 
@@ -178,10 +180,10 @@ retrieval immediately.
 {
   "hooks": {
     "SessionStart": [
-      {"hooks": [{"type": "command", "command": "gaius-hook SessionStart", "timeout": 15}]}
+      {"hooks": [{"type": "command", "command": "gaius-hook SessionStart --harness claude", "timeout": 15}]}
     ],
     "UserPromptSubmit": [
-      {"hooks": [{"type": "command", "command": "gaius-hook UserPromptSubmit", "timeout": 10}]}
+      {"hooks": [{"type": "command", "command": "gaius-hook UserPromptSubmit --harness claude", "timeout": 10}]}
     ]
   }
 }
@@ -205,6 +207,65 @@ pinned `uvx` fallback. Prompt retrieval needs a local CLI. Its MCP server
 uses [a separate package pin](../.mcp.json) and can fetch dependencies.
 The optional post-edit check needs `jq` and `mnemosyne`. Avoid registering
 the same hooks or MCP server twice. No bundled hook blocks tool use.
+
+### agy
+
+For agy (Google Antigravity CLI), first configure `retire.exclude_dirs.agy` in
+`~/.gaius/config.yaml` (an empty list `agy: []` includes all workspaces; missing
+configuration fails closed). Then merge the memory entries into
+`~/.gemini/config/hooks.json`:
+
+```json
+{
+  "gaius-memory": {
+    "SessionStart": [
+      {"type": "command", "command": "gaius-hook SessionStart --harness agy", "timeout": 20}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "gaius-hook PreInvocation --harness agy", "timeout": 15}
+    ]
+  }
+}
+```
+
+`gaius-hook --harness agy` emits agy's native `injectSteps` envelope, verifies
+the session's workspace folders with `gaius agy-scope`, skips sub-agents and
+non-user turns, and honors `touch ~/.gaius/agy-inject-disabled` to pause
+injection immediately.
+
+### OpenCode
+
+Configure both `retire.exclude_dirs.opencode` and `opencode.memory_servers` in
+`~/.gaius/config.yaml` (`memory_servers` is empty by default so memory never
+leaves your machine for unapproved model endpoints).
+
+Use the generic OpenCode plugin in
+[`integrations/opencode/gaius-memory.js`](../integrations/opencode/gaius-memory.js)
+(see its [README](../integrations/opencode/README.md)), which calls
+`gaius-hook SessionStart|UserPromptSubmit --harness opencode` and substitutes
+memory placeholders only on outbound requests matching `opencode.memory_servers`.
+Pause injection at any time with `touch ~/.gaius/opencode-inject-disabled`.
+
+### Grok
+
+Register `gaius-hook SessionStart --harness grok` and
+`gaius-hook UserPromptSubmit --harness grok` in your Grok hooks configuration
+(staying on classic prompt policy). Pause injection at any time with
+`touch ~/.gaius/grok-inject-disabled`.
+
+### Prompt defaults
+
+The default is `classic`. To try the [client policies](retrieval.md#prompt-policies)
+set `GAIUS_CONTEXT_POLICY=adaptive` before starting a client with a matching
+CLI and hook. This selects `claude`, `codex`, `opencode`, or `agy` according to
+the recognized prompt hook (Grok stays on `classic`). To pin a policy
+explicitly, use `classic`, `claude`, `codex`, `opencode`, or `agy`. Per-client
+settings `GAIUS_CLAUDE_CONTEXT_POLICY`, `GAIUS_CODEX_CONTEXT_POLICY`,
+`GAIUS_OPENCODE_CONTEXT_POLICY`, and `GAIUS_AGY_CONTEXT_POLICY` override the
+common setting. An unrecognized client or invalid setting uses classic. An
+explicit CLI `--context-policy` has highest priority. Manual calls and startup
+ignore the prompt environment settings. Opting in does not install or enable
+the prompt hook.
 
 ### Limits and diagnostics
 
@@ -262,11 +323,11 @@ several limits or [evidence policies](retrieval.md#evidence-policies).
 Use `gaius explain` immediately after each attempt.
 
 ```sh
-gaius inject --task "check queue retries" --corpus-limit 0
+gaius inject --budget 1200 --task "check queue retries" --corpus-limit 0
 gaius explain
-gaius inject --task "check queue retries" --corpus-limit 8
+gaius inject --budget 1200 --task "check queue retries" --corpus-limit 8
 gaius explain
-gaius inject --task "check queue retries" --fact-policy checked
+gaius inject --budget 1200 --task "check queue retries" --fact-policy checked
 gaius explain
 ```
 

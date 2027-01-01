@@ -4,6 +4,60 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.6.0
+
+See the [0.6.0 release notes](docs/release-0.6.0.md) for upgrade, verification
+and rollback steps.
+
+### Added
+
+- **Five-harness parity (`claude`, `codex`, `grok`, `opencode`, `agy`)**:
+  canonical harness list (`gaius/harness_names.py`) shared across extraction,
+  telemetry, concord and hook observers.
+- **OpenCode and agy session mining**: `gaius retire` auto-sweeps OpenCode
+  (`gaius opencode-retire`) and agy / Google Antigravity CLI (`gaius agy-retire`)
+  when `retire.exclude_dirs.{opencode,agy}` is configured, with persistent
+  `left_out_sessions` tracking and `retire.exclude_models`.
+- **Fail-closed scope commands**: `gaius opencode-scope` (including `--servers`
+  for `opencode.memory_servers`) and `gaius agy-scope` check workspace and
+  endpoint eligibility before hooks or plugins deliver memory.
+- **Five-harness `gaius-hook` and `gaius init`**: `gaius-hook` supports
+  `--harness {claude,codex,grok,opencode,agy}` (keeping `--codex` as an alias)
+  and `PreInvocation` for agy's native `injectSteps` envelope, sub-agent/turn
+  filtering, scope checks, and per-harness kill-switch flags. Ships a generic
+  OpenCode plugin in `integrations/opencode/`. `gaius init --backend` now
+  accepts all five harnesses.
+- **Opt-in adaptive prompt policies**: set `GAIUS_CONTEXT_POLICY=adaptive`
+  (or `GAIUS_<HARNESS>_CONTEXT_POLICY`) for site/environment/workload matching,
+  one current note per named control, and abstention on weak matches across
+  Claude Code, Codex, OpenCode and agy. Classic retrieval stays the default.
+- **Authority trust gate (`gaius/trust_gate.py`)**: facts claiming approval,
+  authorization, allowlists, exemptions or operator permission are withheld
+  from search and injection (and excluded from training) until confirmed by a
+  human at a terminal (`gaius confirm`).
+- **Tool-call diagnostics ([`gaius actions`](docs/actions.md))**: searches
+  recorded tool calls, lists `--failed` and `--repeated` steps across harnesses
+  (including agy `run_command`), and records failed tool calls up to 4,000
+  characters of arguments via `PostToolUseFailure`.
+- **Concord roster, tree and lead leases**: built-in roster readers for
+  OpenCode v2 SQLite (`concord_opencode.py`) and agy presence locks
+  (`concord_agy.py`), `gaius concord tree`, and `gaius concord lead` /
+  `lead send` / `lead inbox`.
+
+### Changed
+
+- Re-anchored `README.md`, `docs/getting-started.md`, and `docs/inject.md` on
+  Gaius's core offline ops memory lifecycle across five harnesses, moving
+  `gaius deck`, `gaius practice`/`changes`, `gaius quiz`, and the Quartz
+  exercise into an optional human-in-the-loop review section.
+- `gaius retire` re-reads grown Codex, Grok, OpenCode and agy sessions
+  incrementally, records `said_at` prompt timestamps for Grok/OpenCode, and
+  excludes Codex commentary and guardian approval checks (`guardian_review`).
+- Credential screening now catches passwords, API keys, bearer headers, and
+  `curl -u` across Grok and Codex answers as well as Claude sessions.
+- Codex roster liveness now also checks the session file's last write time so
+  active sessions stay live past the day they were named.
+
 ## 0.5.0
 
 See the [0.5 release notes](docs/release-0.5.0.md) for examples, upgrade and rollback steps.
@@ -95,159 +149,26 @@ See [0.3 release notes](docs/release-0.3.0.md) for upgrade, verification and rol
   checks complete candidate facts before returning excerpts. The new prompt adapter uses
   stdin and suppresses the task in the injection header.
 - New traces omit prompt and fact text. Local IDs and hashes can still link
-  records. `GAIUS_TRACE=0` disables new explanations while other telemetry
-  continues. Keep session-derived data and backups private.
-- New default facts databases use private file permissions. Local telemetry
-  writers check ownership and tighten permissions on existing database files.
+  events to sensitive records. `GAIUS_TRACE=0` disables new explanation traces.
+- Local telemetry and rank-worker sockets enforce private permissions and
+  ignore symlinked or non-regular files.
 
-### Upgrading
+## 0.2.0
 
-Follow the [upgrade checklist](docs/getting-started.md#upgrade-from-02).
-Back up existing data before schema updates. Install the compatible CLI
-before enabling prompt hooks and restart persistent workers after upgrading.
-The bundled hooks provide advisory context. Action blocking requires
-[separate enforcement](docs/hard-gates.md).
+- Human-only `gaius confirm` / `reject` enforcement (`require_human`).
+- Credential filter on `inject`, `search`, and `promote`.
+- Leitner spaced-repetition review loop (`gaius quiz`).
+- Context spin (`gaius spin`) and baton handoff library.
 
-## [0.2.0] - 2026-08-25
+## 0.1.2
 
-### Security
+- Externalized leak-gate patterns and publish-boundary hardening.
 
-- `gaius confirm` and `gaius reject` are now gated behind `require_human()`,
-  which refuses known agent environments and a non-tty. `confidence_source='human'`
-  is the trust anchor of the review loop: an agent able to mint it can launder its
-  own output into "human-confirmed". Only a human at a terminal can set it.
-- Corpus facts carrying credential material are filtered out of `inject` and
-  `search` before they reach a model provider. Credential shapes (provider tokens,
-  private-key headers, vault markers, URLs with embedded userinfo) are a DROP
-  signal; prose *about* a leak is kept, since that is the reusable lesson.
+## 0.1.1
 
-### Fixed
+- Docs overhaul, canonical Apache 2.0 license, `gaius init --backend --yes`,
+  and pinned `mcp<2` (later lifted to `<3` once MCP 2 compatibility landed).
 
-- `gaius inject` no longer crashes on an install with no memory directory.
-  `MEMORY_DIR` is `Path | None`, and a fresh install resolves it to `None` — the
-  memory-file pass then raised `TypeError: unsupported operand type(s) for /:
-  'NoneType' and 'str'` on its first iteration. The memory-file scan is now
-  skipped when there is no memory directory to scan.
-- `gaius spin` is a runnable command again. `gaius/spin.py` shipped in 0.1.x
-  while its CLI registration did not, so `gaius spin` was not dispatchable; its
-  `--transcript` path also raised `ModuleNotFoundError` on an unshipped import.
+## 0.1.0
 
-### Added
-
-- `gaius spin` — HITL context-spin: reuse or replace the newest same-skill handoff
-  without evicting peers. `gaius baton` remains as a tombstone verb pointing at it.
-- `gaius.baton` now ships as the author library that `spin` builds on. It was
-  previously excluded, which also stripped `spin`'s CLI registration — so
-  `gaius/spin.py` shipped while `gaius spin` was not a runnable command.
-- `gaius quiz` — Leitner-box human review over corpus facts. Mutating path is
-  human-only (refuses known agent environments and a non-tty); `--report` is
-  read-only calibration (box histogram + miss-rate by domain). First confirm
-  writes `confidence_source='human'`; repeats only move the box and do not
-  increment `confirmation_count`.
-- `gaius.leitner` — content-agnostic scheduler (`qid`, `grade`, `draw`) shared
-  by the quiz CLI and any card deck.
-- `gaius.cards` — MCQ validator and JS renderer. Question content is
-  caller-owned and does not ship.
-
-- Profile provenance (`kub0.profile.sha256`, BA-6): hash over instruction
-  files (CLAUDE.md / AGENTS.md), the skills *name* list, structural MCP
-  config (name/type/command/url — never env or headers), model, and
-  sampling. Digest only — file bodies never leave the node. New
-  `session_profiles` table (CREATE TABLE IF NOT EXISTS, upsert on
-  session_id). SessionStart hook `gaius-profile-stamp` (Claude + Grok);
-  `gaius-claude-wrap` stamps `OTEL_RESOURCE_ATTRIBUTES` at process start
-  (a SessionStart hook is too late for the resource). CLI:
-  `python3 -m gaius.telemetry {session-start,profile-hash,profile-env,profile}`.
-  Fail-open everywhere.
-  Post-review (3-lens panel, 12/17 confirmed): instruction-file walk
-  stops at $HOME or git root (never `/`); MCP `command`/args run the
-  same token-shape redaction as telemetry; `timeout --kill-after` on
-  wrap+stamp; wrap honors `KUB0_PROFILE_SHA256` pin and `--model`;
-  `merge_otel_resource` only preserves a 64-hex pin; unset HOME no
-  longer aborts wrap/stamp.
-
-- Before/after state capture on `tool_events` (BA-1): two new columns,
-  `state_sha256` (hash of the file at `tool_input.file_path`/`notebook_path` —
-  before the call on `pre` rows, after it on `post` rows, with `absent` /
-  `over-cap:<bytes>` sentinels) and `result_sha256` (hash of the canonical-JSON
-  `tool_response` on `post` rows). Hashes only — file content and responses are
-  never stored. The schema migrates additively (`ALTER TABLE`) on first write;
-  existing rows read NULL. Pre/post rows pair on `(session_id, args_sha256)`,
-  since the args hash covers `tool_input` only. A third column `call_id`
-  captures the harness `tool_use_id`/`toolUseId` when present, making the
-  pre/post pairing exact even for repeated identical calls (the args-hash join
-  is ambiguous there). The `gaius-observe` hook now computes the file hash
-  synchronously in-shell before its backgrounded write (a backgrounded hash
-  races the tool call itself — TOCTOU) and hands it over via
-  `GAIUS_STATE_SHA256`; wire it with a PostToolUse `""` matcher alongside the
-  existing PreToolUse entry. If the column migration cannot land (locked or
-  readonly DB at init), inserts degrade to the legacy column list so rows are
-  still logged — never silently dropped for the life of a cached connection.
-  Known limitations (documented, accepted): the sync hash adds bounded latency
-  to file-path tool calls by design; state/result hashes are deterministic
-  unsalted digests — treat the telemetry DB itself as sensitive, since a
-  digest of low-entropy secret content is an offline-confirmation oracle.
-
-## [0.1.2] - 2026-08-01
-
-### Changed
-
-- The poster identity used by `gaius drift --post-council` is now read from
-  `council.agent` in `~/.gaius/config.yaml` and defaults to `gaius`. It was
-  previously hardcoded to one deployment's agent name, so every other install
-  posted under a name that was not theirs. Set `council.agent` to keep a
-  specific identity.
-- Domain-keyword and skill-to-domain defaults no longer ship deployment-specific
-  product names. Use `domain_keywords` in `~/.gaius/config.yaml` to add your own.
-
-### Security
-
-- The CI leak gates held their denylist inline, which meant the files that exist
-  to keep internal naming out were the one place a code search returned it. The
-  terms now load from a single encoded source shared by all three gates, and
-  every gate fails closed when that source is missing or does not decode — an
-  empty pattern would otherwise read as "clean" while checking nothing.
-- The unit-test guards that assert no internal name reached a shipped default
-  had the same problem: they spelled the roster inline, in files that ship. They
-  now load it from the same source. One guard had split a string literal to
-  avoid tripping the leak scanner, and documented that it did so; it now matches
-  against the shared denylist instead.
-
-## [0.1.1] - 2026-08-01
-
-### Added
-
-- Five new docs pages: `getting-started`, `hard-gates`, `inject`,
-  `review-lifecycle`, `kg`.
-- `gaius init --backend <name>` and `--yes` — non-interactive setup for
-  scripted installs and CI.
-
-### Changed
-
-- `gaius inject --budget` is now optional with a default (was required).
-- Quickstart now uses `gaius init` instead of hand-editing
-  `~/.gaius/config.yaml`.
-
-### Fixed
-
-- `LICENSE` restored to the canonical Apache-2.0 text so GitHub license
-  detection recognizes it.
-
-### Security
-
-- Dependency updates: `mcp`, `starlette`, `python-multipart`, `cryptography`,
-  `pyjwt`, and related transitive pins.
-- GitHub Actions pinned to full commit SHAs.
-- Publish-pipeline hardening (tighter leak-scan and artifact guards).
-
-## [0.1.0] - 2026-07-29
-
-### Added
-
-- Initial PyPI release: `gaius` CLI, MCP server (`gaius-mcp`), and Claude Code
-  plugin.
-
-[0.2.0]: https://github.com/jkubo/gaius/releases/tag/v0.2.0
-[0.1.2]: https://pypi.org/project/gaius-memory/0.1.2/
-[0.1.1]: https://pypi.org/project/gaius-memory/0.1.1/
-[0.1.0]: https://pypi.org/project/gaius-memory/0.1.0/
+- Initial public release of `gaius-memory` on PyPI and Claude Code plugin.

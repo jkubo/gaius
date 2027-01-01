@@ -11,6 +11,88 @@ gaius explain --json
 gaius doctor --hours 24 --json
 ```
 
+## Prompt policies
+
+Classic selection is the default. With a matching CLI and prompt hook,
+`GAIUS_CONTEXT_POLICY=adaptive` opts into the recognized client's policy.
+It changes mined facts only. The same policy can be previewed manually
+with an explicit client name. Compare outputs and inspect each trace.
+
+```sh
+for mode in classic codex claude; do
+  printf '%s' 'site=willow env=prod workload=reports controls=account,team,region' |
+    gaius inject --budget 1200 --task-stdin --no-always-skills --context-policy "$mode"
+  gaius explain
+done
+```
+
+### Matching the task
+
+For the example above, the adaptive selector looks for Willow production
+reports. It requests three independent records, one for each named
+control. A high semantic score cannot rescue a conflicting site or a
+missing required workload. When a record has no explicit label, an exact
+word or phrase can provide evidence. Prefer explicit labels in the request
+and the record. Natural language and aliases are heuristics and cannot
+enforce access boundaries.
+
+- Use `site=willow`, `environment=prod` or `env=prod`, and
+  `workload="batch reports"` or `service=reports`. A colon can replace the
+  equals sign. Recognized environment aliases include production, staging
+  and development. Phrases such as `at Willow in staging` also give hints.
+  Explicit lane, region, tenant, namespace, cluster and project labels can
+  disqualify a record with a conflicting value.
+- Use `control=team` on one record and `controls=team,account,region`
+  in the task. The selector also recognizes `under team and account controls`.
+  Short single-word control names work best. Repeated names count once.
+  Exact field terms participate in BM25 scoring alongside the task words.
+- For a named control with several matching records, use a numeric
+  `revision=4` or `rev 4`. A unique highest revision can win within a
+  matched scope. Tied leaders, unversioned alternatives or incompatible
+  scope labels can cause abstention. The selector cannot tell whether a
+  version number is authoritative.
+
+### Depth and abstention
+
+Both opt-in policies enforce at least `uncontested` evidence. A stricter
+`checked` policy still applies. The configured corpus ceiling, priority
+threshold, semantic floor and available budget still constrain selection.
+
+| Task | Codex and Claude behavior |
+|---|---|
+| Named controls | One winner per requested control, up to eight. A missing control or an insufficient limit withholds the whole group. A distinct note previously supplied to the same session counts toward coverage. |
+| No named controls | Up to two strong matches. The second needs at least 50% of the first priority on Codex and 85% on Claude. |
+| Insufficient evidence | Skip weak, ambiguous and unrelated candidates. A manual search can inspect a wider history. |
+| Classic mode | Preserve 0.3.0 selection, with the existing limit of up to eight. |
+
+Ordinary strong matches share two meaningful query terms, the single
+meaningful term of a short query, or a cosine of at least 0.65. A complete
+scope also qualifies with a matching requested control, one shared term
+or a scope-only query. A lone overlap on a longer unscoped task is weak.
+
+### Exclusion counts
+
+- `inactive` covers explicit archived, expired, revoked or superseded
+  status and elapsed `expires`, `expires_at` and `valid_until` timestamps.
+  Date-only values expire at the start of that UTC day.
+- `stale` excludes live or inferred claims with an unknown evidence age
+  or an age of at least 60 days. A new sighting alone does not reset age.
+- `site_absent` counts rows that lack the sole requested site name.
+  They contribute to document frequencies but skip individual scoring.
+  Matching a substring alone is insufficient to qualify.
+- `scope_mismatch`, `missing_scope` and `control_mismatch` report
+  inconsistent or missing evidence. `older_revision` and `ambiguous`
+  describe revision and scope decisions.
+- `weak_match`, `unrelated` and `weak_tail` distinguish insufficient
+  relevance from a lower-ranked match that missed the second slot.
+- `incomplete` counts groups withheld at selection or display, including
+  groups that would exceed the estimated budget with framing. A named
+  control retains its full fact text. The prompt adapter can omit the
+  mined block on overflow. Check delivery clipping separately.
+
+See [hook overrides](inject.md#prompt-defaults) and
+[rollback](release-0.3.1.md#rollback).
+
 ## Reading a trace
 
 `gaius explain` reads the latest retained trace. For a particular injection,
@@ -31,8 +113,11 @@ delivery. Within `corpus` inspect the following fields.
 | `embedding_ms`, `memory_ms`, `elapsed_ms` | Query embedding, curated memory retrieval and corpus ranking, respectively. Hook elapsed time also includes process and wrapper overhead. |
 | `screened`, `counts.pool` | Number excluded by the full-text screen and remaining pool size. Domain requests can filter the pool further. |
 | `counts.below_floor`, `counts.no_cosine` | Semantic exclusions and records eligible for lexical-only ranking. A missing similarity is a separate case from a poor match. |
-| `counts.eligible` | Candidates after scoring, priority and evidence policy. The budget, display checks and duplicates can reduce the final count. |
-| `selected` | At most eight local row IDs, evidence summaries, score factors, estimated token costs and priorities. |
+| `context_policy`, `policy` | Effective prompt and evidence policies. Traces from older versions use classic selection. |
+| `control_count` | Number of distinct requested controls, capped at eight. Neither names nor query values are retained in this field. |
+| `requested_limit`, `limit` | Requested corpus ceiling and the ceiling after applying the prompt policy. |
+| `counts.eligible` | Candidates on the shortlist. For named controls the priority check follows revision selection. The budget, display checks and duplicates can reduce the final count. |
+| `selected` | At most eight local row IDs, evidence summaries, score factors, estimated token costs and priorities. Client policies include a `match` label. |
 
 Counts can overlap. Missing count keys mean zero for an executed ranking.
 The selector stops at the slot or budget limit, so selection-stage exclusions
@@ -96,7 +181,9 @@ gaius inject --task "queue retention" --budget 1800 --no-rank-cache
 ```
 
 The worker exits after 15 idle minutes by default. Ctrl-C stops it sooner.
-Restart it after changing code or settings. There is no automatic startup.
+It also exits after the first request that finds its source files changed; a
+supervisor can then start the new code. Restart it after changing settings.
+There is no automatic startup.
 Use `GAIUS_RANK_CACHE=0` to bypass it across hook invocations. It holds the
 screened corpus, vocabulary, static TF-IDF and vector chunks in memory.
 Allow memory for the entire corpus. NumPy is optional. The worker accelerates

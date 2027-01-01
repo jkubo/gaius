@@ -345,11 +345,11 @@ def scan_overview_header(memory_dir: Path, threshold: int = OVERVIEW_HEADER_WARN
 #
 # Measured 2026-08-27 (mnemos #268), list items excluding ## Entry points:
 #   troubleshooting n=164  p50=582  p90=1418  max=2138
-#   project         n=17   p50=804  p90=2456  max=5437  (APP vertical, 45 links)
+#   project         n=17   p50=804  p90=2456  max=5437  (JDT vertical, 45 links)
 #   feedback        n=17   p50=440  p90=1428  max=3750  (HARD — General catalog)
 # project/ and feedback/ are EXCLUDED: their lines are hub/catalog rows — density
 # is the job of the Gap-32 split, not gloss accretion. A 1,400 B bar would flag
-# the APP vertical and HARD-General every run (alarm fatigue on the load-bearing
+# the JDT vertical and HARD-General every run (alarm fatigue on the load-bearing
 # lines). Threshold = troubleshooting p90 rounded (~1,400 B), UTF-8 bytes.
 #
 # ADVISORY (YELLOW) by construction — an INDEX gloss is hand-written and
@@ -395,12 +395,12 @@ def scan_index_entry_sizes(memory_dir: Path, threshold: int = INDEX_ENTRY_WARN):
 # Signature, per changed line: its closest HEAD line in the same diff hunk survives as an
 # EXACT subsequence (insert-only opcodes) and an insert is glued mid-word at EVERY
 # rotation-equivalent position. The slide is the load-bearing part: without it
-# `Logger` -> `Logger, Runner` can align as `Logg[er, Runn]er`, and a
+# `Claudeus` -> `Claudeus, Grokus` aligns as `Claude[us, Grok]us`, and a
 # `[[x]]` -> `[[specs/x]]` link rewrite as `[[s[pecs/s]ystem`.
 # `**Last updated**:` is skipped (a chain field, Gap 64 owns it); a pure-whitespace insert
 # is a word split, not a splice.
 # Measured 2026-09-29 (mnemos #291, /fable pass): recall on the 09-22 incident 7/16 files (nodes.md, the
-# APP auth posture, both storage.md, observability, tessera grant-mint, _index.md). ⛔ It
+# JDT auth posture, both storage.md, observability, tessera grant-mint, _index.md). ⛔ It
 # MISSES a fusion at a word END (`nodes=20` -> `nodes=2018`), one against a side that was
 # never committed, a split line, and a resurrected block; those need history, not this
 # scan (troubleshooting/livesync-concat-resolution-corrupts-the-vault.md). False
@@ -817,7 +817,7 @@ def scan_recent_state_duplicates(path: Path, df_cap: int = DUP_DF_CAP):
 # wrong value), and a blanket expiry is wrong too: the other 3 were still true.
 #
 # So this LISTS the claims for re-verification; it does not judge them. Resolving
-# `#N` to a repo is the hard part (ansible, artifact-api and service-probe all
+# `#N` to a repo is the hard part (ansible, detonate-api and vigiles-probe all
 # have a #14), so the check stays with the reader:
 #   Forge API state/merged in the named repo. git log --grep='(#N)' sees a
 #   merge commit only — a CLOSED unmerged PR has none, so it looks still open.
@@ -833,7 +833,7 @@ def scan_recent_state_duplicates(path: Path, df_cap: int = DUP_DF_CAP):
 # A claim quoted as the superseded value ("⛔ do not re-cite '#772 NOT merged'")
 # is the correction, not the claim, and is skipped.
 PR_CLAIM_FILES = ("MEMORY.md",) + tuple(sorted(INCLUDE_FILES))
-# repo-prefixed (`ansible#400`, `app-prototype#375`) or bare (`#449`); 2-4 digits
+# repo-prefixed (`ansible#400`, `jdt-prototype#375`) or bare (`#449`); 2-4 digits
 # as in _DUP_ISSUE. `&#` excludes HTML entities.
 _PR_REF = re.compile(r"(?:(?P<repo>[A-Za-z][\w.-]*)#|(?<![\w#&])#)(?P<n>\d{2,4})\b")
 # The FIRST state word after the ref decides. Terminal words are listed so that

@@ -11,11 +11,10 @@ The two JSON caches are files the CLIs maintain for themselves. When one is
 older than REFRESH_AFTER_S, the CLI is asked for its list once (bounded, and
 not retried for REFRESH_RETRY_S), then the file is read.
 
-The claude table is minified into the executable, so reading it is the one
-fragile source. A mise shim is a symlink to mise itself, so it is asked where
-the real claude is rather than scanned. If a release changes its shape the catalog comes back empty
-with a `problem` saying so, and the caller shows that. It never falls back to a
-list written here: a stale list looks exactly like a current one.
+Claude ships a minified table or a pool of strings in a compiled Bun client.
+Both formats are fragile. When mise manages the executable, ask mise for the
+real path. If neither format is recognized, the caller shows the catalog's
+`problem`. A stale list written here would look exactly like a current one.
 
 Only names and display labels leave this module. The grok cache also carries
 per-model api_key / env_key / api_base_url fields; none of them are read.
@@ -46,6 +45,7 @@ _CLAUDE_ENTRY = re.compile(
     rb'\{"?id"?:"(claude-[a-z0-9.-]+)","?family"?:"([a-z0-9-]+)",'
     rb'"?display_name"?:"([^"]{1,64})"'
 )
+_CLAUDE_LABEL = re.compile(rb"Claude ([A-Z][a-z]{1,19}) ([0-9]{1,2})\.([0-9]{1,2})(?![0-9]|\.[0-9])")
 # Only what a refresh needs; the UI's own environment stays out of a vendor CLI.
 _REFRESH_ENV = ("HOME", "PATH", "LANG", "GROK_HOME", "CODEX_HOME", "XDG_CONFIG_HOME")
 
@@ -236,6 +236,25 @@ def _from_cache(worker: str, path: Path, refresh_argv: list[str] | None, parse) 
     return catalog
 
 
+def _claude_pool(mm: mmap.mmap) -> list[tuple[bytes, bytes, bytes]]:
+    """Pair display names with versioned IDs in the same packed string pool."""
+    if mm.find(b"BunStandalone") < 0:
+        return []
+    found = []
+    for label in _CLAUDE_LABEL.finditer(mm):
+        family, major, minor = label.groups()
+        ident = b"-".join((b"claude", family.lower(), major, minor))
+        # Bun packs literals together without separators. Require the matching
+        # ID near its label (the catalog spans a few KiB), never just a name
+        # in help text or a prefix of a dated or longer version.
+        start = max(0, label.start() - 8192)
+        end = min(len(mm), label.end() + 8192)
+        pattern = re.compile(re.escape(ident) + rb"(?![0-9.-])")
+        if pattern.search(mm, start, end):
+            found.append((ident, family.lower(), label.group()))
+    return found
+
+
 def _claude(binary: str | None) -> Catalog:
     resolved = binary if binary and os.path.isabs(binary) else shutil.which(binary or "claude")
     if not resolved:
@@ -259,6 +278,10 @@ def _claude(binary: str | None) -> Catalog:
     try:
         with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             found = [m.groups() for m in _CLAUDE_ENTRY.finditer(mm)]
+            source = f"{path.name} CLI built-in model table"
+            if not found:
+                found = _claude_pool(mm)
+                source = f"{path.name} CLI packed model names and IDs"
     except (OSError, ValueError) as exc:  # ValueError: an empty file cannot be mapped
         catalog = Catalog(problem=f"could not read {path.name} ({type(exc).__name__})")
     else:
@@ -272,8 +295,7 @@ def _claude(binary: str | None) -> Catalog:
             models.append(Model(ident, name, family,
                                 _version(tail.group(1)) if tail else ()))
         if models:
-            catalog = Catalog(_arrange(models),
-                              source=f"{path.name} CLI built-in model table")
+            catalog = Catalog(_arrange(models), source=source)
         else:
             catalog = Catalog(problem=f"no model table found in the {path.name} "
                                       f"executable; its format may have changed")

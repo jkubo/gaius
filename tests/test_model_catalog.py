@@ -292,6 +292,38 @@ def test_the_claude_table_is_read_from_the_executable(tmp_path):
     assert catalog.source == "claude CLI built-in model table"
 
 
+def test_packed_claude_labels_require_matching_ids_and_sort_numerically(tmp_path):
+    pool = (b"BunStandalone\x00Claude Sonnet 5.6scriptClaude Sonnet 5.10other"
+            b"claude-sonnet-5-10text.us.anthropic.claude-sonnet-5-6other"
+            b"Claude Sonnet 5.6Claude Opus 5.6claude-haiku-5-6")
+    catalog = mc.discover("claude", claude_binary=_claude_binary(tmp_path, pool))
+    assert catalog.problem is None
+    assert catalog.source == "claude CLI packed model names and IDs"
+    assert catalog.models == (
+        mc.Model("claude-sonnet-5-10", "Claude Sonnet 5.10", "sonnet", (5, 10), True),
+        mc.Model("claude-sonnet-5-6", "Claude Sonnet 5.6", "sonnet", (5, 6)),
+    )
+
+
+@pytest.mark.parametrize("payload", [
+    b"Claude Sonnet 5.6 claude-sonnet-5-6",
+    b"BunStandalone Claude Sonnet 5.6 claude-sonnet-5-60 claude-sonnet-5-6-20261201",
+    b"BunStandalone Claude Sonnet 5.60 claude-sonnet-5-6",
+    b"BunStandalone Claude Sonnet 5.6" + b" " * 9000 + b"claude-sonnet-5-6",
+])
+def test_unrelated_or_partial_claude_strings_are_not_choices(tmp_path, payload):
+    catalog = mc.discover("claude", claude_binary=_claude_binary(tmp_path, payload))
+    assert not catalog.models
+    assert "no model table found" in catalog.problem
+
+
+def test_structured_claude_entries_take_priority_over_packed_strings(tmp_path):
+    binary = _claude_binary(tmp_path, _TABLE + b"BunStandalone Claude Opus 9.9claude-opus-9-9")
+    catalog = mc.discover("claude", claude_binary=binary)
+    assert len(catalog.models) == 4
+    assert "claude-opus-9-9" not in _values(catalog)
+
+
 def test_a_table_repeated_in_the_binary_is_listed_once(tmp_path):
     catalog = mc.discover("claude", claude_binary=_claude_binary(tmp_path, _TABLE * 3))
     assert len(catalog.models) == 4

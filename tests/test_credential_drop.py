@@ -22,6 +22,7 @@ These tests pin BOTH halves:
                iteration of this regex ate full 40-char git SHAs, which are
                indistinguishable from a Forgejo PAT by shape alone.
 """
+import base64
 import json
 
 import pytest
@@ -328,3 +329,98 @@ def test_mine_session_still_stages_the_lesson(tmp_path):
     assert sections is not None, "mining returned nothing for a legitimate finding"
     blob = "\n".join(str(v) for v in sections.values())
     assert "kubectl describe" in blob
+
+
+# ── a password, key or header named with its value ────────────────────────────
+
+_X = "x7Kp2" + "Qw9Zr4Lm8"      # invented; in two parts, so that no scanner takes this file for a leak
+
+
+@pytest.mark.parametrize("text", [
+    f"the password: {_X} was set today",
+    f"Password: `{_X}`",
+    f'{{"password": "{_X}"}}',
+    f"the unit has DB_PASSWORD={_X} in it",
+    f"PASSWORD='{_X}'",
+    f"run it with --password {_X} now",
+    f"run it with --db-password {_X} now",
+    f"API_KEY={_X}{_X}",
+    f"X-API-Key: {_X}",
+    f"Authorization: Bearer {_X}{_X}",
+    f"authorization: bearer {_X}{_X}",
+    f"curl -s -u admin:{_X} https://host/metrics",
+    f"curl --user 'admin:{_X}' https://host/metrics",
+])
+def test_a_secret_named_with_its_value_is_rejected(text):
+    assert has_credential(text)
+
+
+@pytest.mark.parametrize("text", [
+    "the password: it was visible in the process list",
+    "password: required, at least 12 characters",
+    "Password: [REDACTED]",
+    "DB_PASSWORD=$DB_PASSWORD_V2",
+    "DB_PASSWORD=${PASS1}",
+    "PASSWORD=<your-password-1>",
+    "the --password flag was removed in v2",
+    "--password $PASS1",
+    "API_KEY=/run/secrets/key1",
+    "api_key: rotated on 2026-12-08",
+    "Authorization: Bearer $TOKEN_1234567890123",
+    "a bearer token was printed 3 times",
+    "curl -u $USER1:$PASS1 https://host",
+    "curl -u admin https://host:8443/path1",
+    "password_hash: 5f4dcc3b5aa765",
+])
+def test_talk_about_a_secret_without_its_value_is_kept(text):
+    assert not has_credential(text)
+
+
+# ── a sign request of tessera is no credential, whatever else is base64 JSON is ──
+
+def _blob(**more):
+    request = {"fence": "build", "repo": "/work/app", "req": "G-REQ-20261229-010203-abc123", "rp_id": "sign.example",
+               "ttl_hours": 72.0, "units": ["U1", "U2"], **more}
+    return base64.urlsafe_b64encode(json.dumps({k: v for k, v in request.items() if v is not None}).encode()).decode()
+
+
+_TUNNEL = base64.b64encode(json.dumps({"a": "f" * 32, "t": "11111111-2222-3333-4444-555555555555", "s": "Q" * 48}).encode()).decode()
+
+
+@pytest.mark.parametrize("text", [
+    "approve it at https://sign.example/grant#" + "c" * 43 + "." + _blob() + "\nthen run the mint",
+    "approve it at https://sign.example/grant#" + "c" * 43 + "." + _blob().rstrip("=") + ".",
+    f"`{_blob(units=['???>>>~~~'])}`",         # with - or _ in it
+    _blob(renewals=2),
+    _blob(fence=None, units=None),              # `req` and `rp_id` are enough
+])
+def test_a_sign_request_is_no_credential(text):
+    assert not has_credential(text)
+
+
+@pytest.mark.parametrize("text", [
+    _blob(signature="x"),
+    *(_blob(renewals=wrong) for wrong in (True, False, 2.0, "2", [2], {"n": 2})),
+    _blob(renewals=2, signature="x"),
+    _blob(req=None),
+    _blob(rp_id=None),
+    _blob(units=["ghp_" + "a1B2" * 9]),         # a key inside the request
+    _TUNNEL,
+    _blob() + "." + "s" * 43,                   # the middle or the head of a signed token
+    "eyJ" + "h" * 30 + "." + _blob(),
+    "Authorization: Bearer " + _blob(),
+    f"{_blob()} and {_TUNNEL}",
+    f"{_blob()} and the token ghp_" + "a1B2" * 9,
+    f"{_blob()} and the password: {_X}",
+], ids=range(18))
+def test_what_only_looks_like_a_sign_request_or_stands_next_to_one_is_dropped(text):
+    assert has_credential(text)
+
+
+def test_the_named_shapes_stay_linear():
+    import time
+    for text in ("password:" * 12_000, "--a-" * 25_000 + "password ", "curl " * 20_000, "bearer " + "a" * 100_000,
+                 "password: " + "a" * 100_000, "eyJ" * 40_000 + ".a", "eyJ" + "a" * 100_000 + ".a", "curl -u " + "a" * 100_000, "curl -u a:" * 10_000):
+        start = time.perf_counter()
+        has_credential(text)
+        assert time.perf_counter() - start < 1, text[:20]

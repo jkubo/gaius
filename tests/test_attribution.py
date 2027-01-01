@@ -57,9 +57,9 @@ class TestMCPAttribution:
 
         text = "The widget cache TTL is sixty seconds in the default profile."
         monkeypatch.setenv("GAIUS_SESSION_UUID", "sess-a")
-        mcp_server.gaius_fact_add(text, "app", source="label")
+        mcp_server.gaius_fact_add(text, "jdt", source="label")
         monkeypatch.setenv("GAIUS_SESSION_UUID", "sess-b")
-        mcp_server.gaius_fact_add(text, "app", source="label")
+        mcp_server.gaius_fact_add(text, "jdt", source="label")
 
         row = _fact_row(db, text)
         assert set(json.loads(row["sessions"])) == {"sess-a", "sess-b"}, "writers collapsed"

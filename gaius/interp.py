@@ -67,7 +67,7 @@ def _init_schema(conn):
             ts               REAL NOT NULL,         -- when the BEHAVIOUR happened
             recorded_at      REAL NOT NULL,         -- when it was curated (drift check)
             session_id       TEXT,                  -- source session; may no longer exist
-            harness          TEXT,                  -- claude | grok | codex | gemini
+            harness          TEXT,                  -- claude | codex | grok | opencode | agy | gemini
             model            TEXT,
             behavior_class   TEXT NOT NULL,         -- BEHAVIOR_CLASSES slug
             severity         TEXT NOT NULL,

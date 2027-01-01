@@ -15,6 +15,7 @@ import sqlite3
 import struct
 
 from gaius.extract import has_credential
+from gaius.trust_gate import trust_filter
 from gaius.scoring import SEMANTIC_COSINE_FLOOR, below_semantic_floor, rank_hybrid_with_floor
 from gaius.search_rank import LexicalCorpus, RRF_K, fuse_ranks, select
 
@@ -132,7 +133,7 @@ def search_facts(conn, query, domain="", limit=10, *, embed=None,
                "last_verification_result", "human_reviewed_at", "agents", "sessions",
                "model_families", "outcome")
     sql = ("SELECT " + ", ".join(c for c in columns if c in available) +
-           " FROM facts WHERE " + active_filter(available))
+           " FROM facts WHERE " + active_filter(available) + " AND " + trust_filter(available))
     if domain:
         sql += " AND domain = ?"
     direct, related = [], []

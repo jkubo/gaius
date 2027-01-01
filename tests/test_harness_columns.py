@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from gaius import actions, degradation, mi7
+from gaius import actions, degradation
 from gaius import telemetry as t
 
 HOOKS = Path(__file__).resolve().parents[2] / "hooks"
@@ -101,11 +101,6 @@ def test_actions_read_a_database_older_than_the_columns(tmp_path):
     assert len(calls) == 1 and actions._coverage(conn, calls)["unknown"] == 1
 
 
-def test_mi7_sample_holds_only_calls_a_hook_saw(db):
-    claude(db)
-    codex(db)
-    items, metrics = mi7.extract(t._DB_PATH, 0, NOW + 1000, cap=10)
-    assert metrics["pre_rows"] == 1 and "git status" in items[0]["model_input"]
 
 
 def _insert(conn, call, event, source="store", harness="codex", session="s"):

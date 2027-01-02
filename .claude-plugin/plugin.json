@@ -1,7 +1,7 @@
 {
   "name": "gaius",
   "description": "Local ops memory lifecycle manager for AI coding agents (Claude Code, Codex, Grok, OpenCode, agy). Offline SQLite corpus, trust gate, adaptive context hooks, concord coordination, and MCP tools.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "author": {
     "name": "Jay Kubo",
     "url": "https://github.com/jkubo"

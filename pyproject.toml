@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gaius-memory"
-version = "0.6.0"
+version = "0.6.1"
 description = "Local ops memory lifecycle manager for AI coding agents across Claude Code, Codex, Grok, OpenCode, and agy."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-authors = [{ name = "Jay Kubo", email = "jaykubo@outlook.com" }]
+authors = [{ name = "Jay Kubo", email = "6161465+jkubo@users.noreply.github.com" }]
 keywords = ["memory", "ai", "agents", "claude-code", "codex", "grok", "opencode", "agy", "ops", "knowledge-graph"]
 classifiers = [
     "Development Status :: 4 - Beta",

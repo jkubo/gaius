@@ -530,7 +530,7 @@
   "watch": [
     {
       "path": "CHANGELOG.md",
-      "seen": "0.6.0"
+      "seen": "0.6.1"
     }
   ],
   "retired": []

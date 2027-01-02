@@ -4,6 +4,16 @@ Gaius ships under the distribution name `gaius-memory`. This log follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.6.1
+
+See the [0.6.1 release notes](docs/release-0.6.1.md). 0.6.0 was never uploaded
+to PyPI; 0.6.1 is the same code.
+
+### Changed
+
+- The author contact in the package metadata is a GitHub address that does not
+  receive mail. A test keeps it that way.
+
 ## 0.6.0
 
 See the [0.6.0 release notes](docs/release-0.6.0.md) for upgrade, verification

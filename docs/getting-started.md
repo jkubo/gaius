@@ -7,13 +7,13 @@ automatic context.
 ## Install
 
 Use Python 3.11 or newer. The examples use a POSIX shell. The distribution on
-[PyPI](https://pypi.org/project/gaius-memory/0.6.0/) is `gaius-memory`. Both
+[PyPI](https://pypi.org/project/gaius-memory/0.6.1/) is `gaius-memory`. Both
 the Python import and the command are `gaius`.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'gaius-memory==0.6.0'
+python -m pip install 'gaius-memory==0.6.1'
 python -m pip show gaius-memory
 command -v gaius
 command -v gaius-hook
@@ -24,10 +24,10 @@ gaius concord --help
 ```
 
 For a source installation, activate a fresh environment and install the
-[versioned source](https://github.com/jkubo/gaius/tree/v0.6.0).
+[versioned source](https://github.com/jkubo/gaius/tree/v0.6.1).
 
 ```sh
-git clone --depth 1 --branch v0.6.0 https://github.com/jkubo/gaius.git
+git clone --depth 1 --branch v0.6.1 https://github.com/jkubo/gaius.git
 cd gaius
 python -m pip install .
 ```

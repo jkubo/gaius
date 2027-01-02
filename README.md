@@ -21,7 +21,7 @@ gaius explain                                     # inspect selection factors an
 gaius concord status                              # claims, findings, roster and mail across sessions
 ```
 
-[Getting started](docs/getting-started.md) · [0.6.0 release notes](docs/release-0.6.0.md) · [Hooks & injection](docs/inject.md) · [Coordination](docs/concord.md) · [Changelog](CHANGELOG.md) · [License](LICENSE)
+[Getting started](docs/getting-started.md) · [0.6.1 release notes](docs/release-0.6.1.md) · [Hooks & injection](docs/inject.md) · [Coordination](docs/concord.md) · [Changelog](CHANGELOG.md) · [License](LICENSE)
 
 ## Why Gaius
 
@@ -65,9 +65,9 @@ CLI command and Python import are `gaius`. The unrelated bare PyPI project named
 ```sh
 python3 -m venv ~/.venvs/gaius
 . ~/.venvs/gaius/bin/activate
-python -m pip install 'gaius-memory==0.6.0'
+python -m pip install 'gaius-memory==0.6.1'
 # Optional extras:
-# python -m pip install 'gaius-memory[semantic,mcp]==0.6.0'
+# python -m pip install 'gaius-memory[semantic,mcp]==0.6.1'
 
 gaius --help
 gaius-hook --help
@@ -88,7 +88,7 @@ server. Run `gaius init` once afterward to configure your local corpus.
 ### From source
 
 ```sh
-git clone --depth 1 --branch v0.6.0 https://github.com/jkubo/gaius.git
+git clone --depth 1 --branch v0.6.1 https://github.com/jkubo/gaius.git
 cd gaius
 python3 -m venv .venv
 . .venv/bin/activate
@@ -198,7 +198,7 @@ mined facts cleanly, randomize fresh sessions between `GAIUS_CORPUS_LIMIT=0` and
 Expose read and write memory tools directly inside MCP-capable harnesses:
 
 ```sh
-python -m pip install 'gaius-memory[mcp]==0.6.0'
+python -m pip install 'gaius-memory[mcp]==0.6.1'
 claude mcp add gaius -- "$(command -v gaius-mcp)"
 ```
 

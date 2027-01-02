@@ -12,6 +12,14 @@ def test_version_tracks_source_manifest():
     assert __version__ == tomllib.loads(project.read_text())["project"]["version"]
 
 
+def test_package_metadata_names_no_personal_address():
+    # PyPI shows this field to everyone, and a published version cannot be changed.
+    project = Path(__file__).parents[1] / "pyproject.toml"
+    data = tomllib.loads(project.read_text())["project"]
+    people = data["authors"] + data.get("maintainers", [])
+    assert all(p.get("email", "").endswith("@users.noreply.github.com") for p in people)
+
+
 def test_no_database_creation_or_claims_of_healthy_delivery(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(_core, "DB_PATH", tmp_path / "missing.db")
     monkeypatch.setenv("GAIUS_TELEMETRY_DB", str(tmp_path / "missing-telemetry.db"))

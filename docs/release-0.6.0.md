@@ -56,9 +56,9 @@ Use Python 3.11 or newer. Pause active writers and back up `~/.gaius/` before
 upgrading.
 
 ```sh
-python -m pip install --upgrade 'gaius-memory==0.6.0'
+python -m pip install --upgrade 'gaius-memory==0.6.1'
 # If you use MCP or semantic extras:
-# python -m pip install --upgrade 'gaius-memory[mcp,semantic]==0.6.0'
+# python -m pip install --upgrade 'gaius-memory[mcp,semantic]==0.6.1'
 
 gaius --help
 gaius-hook --help
